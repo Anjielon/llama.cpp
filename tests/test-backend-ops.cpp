@@ -1195,6 +1195,23 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
 }
 
 // TODO: [TAG_MUL_MAT_ID_SKIP] see https://github.com/ggml-org/llama.cpp/pull/26631
+static bool is_ternary_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) {
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
     if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MUSA") != 0) {
@@ -1203,6 +1220,10 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         const ggml_tensor * node = ggml_graph_node(gf, i);
         if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {
+            continue;
+        }
+        // the ternary types handle skipped slots on CUDA (zeroed rows on every MUL_MAT_ID path)
+        if (node->op == GGML_OP_MUL_MAT_ID && is_ternary_type(node->src[0]->type)) {
             continue;
         }
         const ggml_tensor * ids = node->src[2];
@@ -5644,6 +5665,121 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
 
+// GGML_OP_KRON_ROT: online Kronecker rotation of the activations (arXiv 2606.13054)
+// y = (R1 kron R2) x on blocks of n1*n2; R in F16 (as in the GGUF) or F32
+struct test_kron_rot : public test_case {
+    const ggml_type type_r;
+    const int64_t n1, n2, k;
+    const std::array<int64_t, 3> nr;   // rows: ne1, ne2, ne3
+    const bool view;                   // x is a non-contiguous view (row stride > k)
+    std::string vars() override { return VARS_TO_STR6(type_r, n1, n2, k, nr, view); }
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2ull * k * (n1 + n2) * nr[0] * nr[1] * nr[2];
+    }
+    test_kron_rot(ggml_type type_r = GGML_TYPE_F16, int64_t n1 = 64, int64_t n2 = 64, int64_t k = 4096,
+                  std::array<int64_t, 3> nr = {1, 1, 1}, bool view = false)
+        : type_r(type_r), n1(n1), n2(n2), k(k), nr(nr), view(view) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, view ? k + 64 : k, nr[0], nr[1], nr[2]);
+        ggml_set_name(x, "x");
+        if (view) {
+            x = ggml_view_4d(ctx, x, k, nr[0], nr[1], nr[2], x->nb[1], x->nb[2], x->nb[3], 0);
+            ggml_set_name(x, "x_view");
+        }
+        ggml_tensor * r1 = ggml_new_tensor_2d(ctx, type_r, n1, n1);
+        ggml_set_name(r1, "r1");
+        ggml_tensor * r2 = ggml_new_tensor_2d(ctx, type_r, n2, n2);
+        ggml_set_name(r2, "r2");
+        ggml_tensor * out = ggml_kron_rot(ctx, x, r1, r2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GGML_OP_ROW_SHIFT: out = y + mu (x) sum_k(x), with broadcast of mu and x over dimensions 1..3
+struct test_row_shift : public test_case {
+    const int64_t n, k;
+    const std::array<int64_t, 3> ny, nm, nx;
+    std::string vars() override { return VARS_TO_STR5(n, k, ny, nm, nx); }
+    test_row_shift(int64_t n = 2048, int64_t k = 4096, std::array<int64_t, 3> ny = {1, 1, 1},
+                   std::array<int64_t, 3> nm = {1, 1, 1}, std::array<int64_t, 3> nx = {1, 1, 1})
+        : n(n), k(k), ny(ny), nm(nm), nx(nx) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * y  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, ny[0], ny[1], ny[2]);
+        ggml_tensor * mu = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, nm[0], nm[1], nm[2]);
+        ggml_tensor * x  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, nx[0], nx[1], nx[2]);
+        ggml_set_name(y, "y"); ggml_set_name(mu, "mu"); ggml_set_name(x, "x");
+        ggml_tensor * out = ggml_row_shift(ctx, y, mu, x);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// whole rotated projection as in the graph: y = W (R x) [+ mu * sum(R x)], W ternary (or F16)
+struct test_kron_rot_mul_mat : public test_case {
+    const ggml_type type_w, type_r;
+    const int64_t m, n, k, n1, n2;
+    const bool shift;
+    std::string vars() override { return VARS_TO_STR8(type_w, type_r, m, n, k, n1, n2, shift); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    test_kron_rot_mul_mat(ggml_type type_w = GGML_TYPE_TQ1_0R_1024, ggml_type type_r = GGML_TYPE_F16,
+                     int64_t m = 512, int64_t n = 1, int64_t k = 2048, int64_t n1 = 32, int64_t n2 = 64, bool shift = true)
+        : type_w(type_w), type_r(type_r), m(m), n(n), k(k), n1(n1), n2(n2), shift(shift) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_ASSERT(k % (n1 * n2) == 0);
+        GGML_ASSERT(k % ggml_blck_size(type_w) == 0); // a row of W is made of whole blocks
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * r1 = ggml_new_tensor_2d(ctx, type_r, n1, n1);
+        ggml_tensor * r2 = ggml_new_tensor_2d(ctx, type_r, n2, n2);
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, type_w, k, m);
+        ggml_set_name(x, "x"); ggml_set_name(r1, "r1"); ggml_set_name(r2, "r2"); ggml_set_name(w, "w");
+        ggml_tensor * xr  = ggml_kron_rot(ctx, x, r1, r2);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, xr);
+        if (shift) {
+            ggml_tensor * mu = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+            ggml_set_name(mu, "mu");
+            out = ggml_row_shift(ctx, out, mu, xr);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// rotated experts: x [k, 1, n] rotated once, mul_mat_id, shift per (row, expert) through get_rows
+struct test_kron_rot_mul_mat_id : public test_case {
+    const ggml_type type_w;
+    const int n_mats, n_used;
+    const int64_t m, n, k, n1, n2;
+    std::string vars() override { return VARS_TO_STR8(type_w, n_mats, n_used, m, n, k, n1, n2); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    test_kron_rot_mul_mat_id(ggml_type type_w = GGML_TYPE_TQ1_0R_1024, int n_mats = 16, int n_used = 8,
+                  int64_t m = 512, int64_t n = 1, int64_t k = 2048, int64_t n1 = 32, int64_t n2 = 64)
+        : type_w(type_w), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), n1(n1), n2(n2) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, type_w, k, m, n_mats);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_tensor * r1  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n1, n1);
+        ggml_tensor * r2  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n2, n2);
+        ggml_tensor * mu  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats);
+        ggml_set_name(as, "as"); ggml_set_name(ids, "ids"); ggml_set_name(x, "x"); ggml_set_name(mu, "mu");
+        ggml_tensor * xr  = ggml_kron_rot(ctx, x, r1, r2);
+        ggml_tensor * y   = ggml_mul_mat_id(ctx, as, xr, ids);                 // [m, n_used, n]
+        // as in llama-graph build_moe_ffn: flattened indices (get_rows with 2D ids would need mu repeated over the tokens)
+        ggml_tensor * mus = ggml_get_rows(ctx, mu, ggml_reshape_1d(ctx, ids, (int64_t) n_used * n));
+        mus = ggml_reshape_3d(ctx, mus, m, n_used, n);                           // [m, n_used, n]
+        ggml_tensor * out = ggml_row_shift(ctx, y, mus, xr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -5865,6 +6001,74 @@ struct test_mul_mat_id_fusion : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_ID_FUSION";
+    }
+};
+
+// residual expert planes as built by llm_graph_context::build_moe_ffn: y = W[ids] x + W2[map[ids]] x, with map[e] = -1
+// for the experts without a plane (MUL_MAT_ID gives zero rows for negative ids). Backends may fuse the three nodes.
+struct test_mul_mat_id_res : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int n_planes;
+    const bool b; // broadcast b matrix
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, n_mats, n_used, n_planes, b, m, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_id_res(ggml_type type_a, int n_mats, int n_used, int n_planes, bool b, int64_t m, int64_t n, int64_t k)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), n_planes(n_planes), b(b), m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * as2 = ggml_new_tensor_3d(ctx, type_a, k, m, n_planes);
+        ggml_tensor * map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
+        ggml_set_name(map, "map");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
+
+        ggml_tensor * map_t = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, map, 1, n_mats, 1), 1, n_mats, n, 1);
+        ggml_tensor * slot  = ggml_get_rows(ctx, map_t, ids);
+        ggml_tensor * ids2  = ggml_cast(ctx, ggml_reshape_2d(ctx, slot, n_used, n), GGML_TYPE_I32);
+
+        ggml_tensor * y  = ggml_mul_mat_id(ctx, as,  x, ids);
+        ggml_tensor * y2 = ggml_mul_mat_id(ctx, as2, x, ids2);
+        // y2 first: the graph then visits the slot ids before the two matmuls, which end up adjacent
+        ggml_tensor * out = ggml_add(ctx, y2, y);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "map") == 0) {
+                std::vector<float> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    data[i] = (i % 3 == 1) ? -1.0f : (float) (i % n_planes);   // a third of the experts without a plane
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_mul_mat_id_ids(ctx, n_mats);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_RES";
     }
 };
 
@@ -9990,6 +10194,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q6_K,
     GGML_TYPE_TQ2_0,
     GGML_TYPE_TQ1_0,
+    GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
@@ -10019,6 +10224,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_Q6_K,
     GGML_TYPE_TQ2_0,
     GGML_TYPE_TQ1_0,
+    GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
@@ -10033,6 +10239,41 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // online Kronecker rotation + per-row shift
+    for (ggml_type tr : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_kron_rot(tr, 64, 64, 4096, {1, 1, 1}));            // decode, 64x64 kron 64x64
+        test_cases.emplace_back(new test_kron_rot(tr, 32, 64, 2048, {1, 1, 1}));            // K = 2048
+        test_cases.emplace_back(new test_kron_rot(tr, 64, 32, 2048, {7, 1, 1}));
+        test_cases.emplace_back(new test_kron_rot(tr, 16, 32,  512, {8, 3, 1}));            // expert down projection (512)
+        test_cases.emplace_back(new test_kron_rot(tr, 64, 64, 4096, {33, 1, 1}));           // prefill
+        test_cases.emplace_back(new test_kron_rot(tr,  8,  8,  256, {5, 2, 3}));            // block repeated 4 times
+        test_cases.emplace_back(new test_kron_rot(tr, 32, 64, 2048, {3, 2, 1}, true));      // x non-contiguous view
+        test_cases.emplace_back(new test_kron_rot(tr,  3,  5,   30, {4, 1, 1}));            // sizes that are not powers of 2
+        test_cases.emplace_back(new test_kron_rot(tr, 64, 64, 12288, {1, 1, 1}));           // three blocks: K = 3*4096
+        test_cases.emplace_back(new test_kron_rot(tr, 64, 64, 12288, {512, 1, 1}));         // three blocks, ubatch 512
+    }
+    test_cases.emplace_back(new test_row_shift(2048, 4096, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}));
+    test_cases.emplace_back(new test_row_shift( 512, 2048, {8, 5, 1}, {8, 5, 1}, {1, 5, 1}));  // experts: x broadcast over the slots
+    test_cases.emplace_back(new test_row_shift(8192, 2048, {9, 1, 1}, {1, 1, 1}, {9, 1, 1}));  // dense, prefill
+    test_cases.emplace_back(new test_row_shift(  17,  300, {3, 2, 2}, {1, 2, 1}, {3, 1, 2}));
+    test_cases.emplace_back(new test_row_shift(4096, 12288, {512, 1, 1}, {1, 1, 1}, {512, 1, 1}));  // three blocks, prefill
+    test_cases.emplace_back(new test_row_shift(4096, 12288, {0, 1, 1}, {1, 1, 1}, {0, 1, 1}));      // ubatch without outputs
+    for (ggml_type tw : {GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0, GGML_TYPE_F16}) {
+        for (int64_t nn : {1, 4}) {
+            test_cases.emplace_back(new test_kron_rot_mul_mat(tw, GGML_TYPE_F16, 512,  nn, 2048, 32, 64, true));
+            test_cases.emplace_back(new test_kron_rot_mul_mat(tw, GGML_TYPE_F16, 2048, nn, 4096, 64, 64, false));
+        }
+        // small k: it must stay a multiple of the block size of the type (TQ1_0R_1024 = 1024), otherwise the row
+        // does not hold a whole block and ggml_mul_mat sees 'a' as transposed (nb[1] < nb[0])
+        if (ggml_blck_size(tw) <= 512) {
+            test_cases.emplace_back(new test_kron_rot_mul_mat(tw, GGML_TYPE_F16, 2048, 1, 512, 16, 32, true));
+        } else {
+            test_cases.emplace_back(new test_kron_rot_mul_mat(tw, GGML_TYPE_F16, 2048, 1, 1024, 32, 32, true));
+        }
+    }
+    test_cases.emplace_back(new test_kron_rot_mul_mat_id(GGML_TYPE_TQ1_0R_1024, 16, 8, 512, 1, 2048, 32, 64));
+    test_cases.emplace_back(new test_kron_rot_mul_mat_id(GGML_TYPE_TQ1_0R_1024, 16, 8, 512, 5, 2048, 32, 64));
+    test_cases.emplace_back(new test_kron_rot_mul_mat_id(GGML_TYPE_TQ1_0, 16, 8, 2048, 3, 512, 16, 32));
     std::default_random_engine rng(0);
 
     // unary ops
@@ -11231,6 +11472,118 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
+    // TQ1_0R_1024 and its packed multi-plane variants: k must be a multiple of the 1024 block
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0R_1024_X2, GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4}) {
+        for (int n : {1, 2, 5, 8, 9, 32, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16, 3, 3072, {2, 1}, {1, 1}));
+        // a row count that is not a multiple of any rows-per-workgroup variant (last workgroup partial)
+        for (int n : {1, 2, 3}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 37, n, 4096, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_get_rows(type_a, 2048, 5, 4, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type_a, 1024, 5, 4, 2, 1, true));
+        for (int n : {1, 3, 8, 9, 32}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false, 512, n, 2048));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, true, 512, 5, 2048));
+        // int8 matmul: partial tiles in m and n, odd k block count, batch broadcast
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200, 67, 3072, {2, 1}, {1, 1}));
+        // large M: the packed planes use the BK = 64 float tiles
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, 67, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 200, 67, 3072));
+        // ids set to -1 (skipped slots, zeroed rows); n >= 9 goes through the batched matmul
+        for (int n : {1, 3, 9, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false, 512, n, 2048, 0, false, true));
+        }
+    }
+    // TQ1_0R_AW (TQ1_0R_1024 + AWSRC records): mat-vec, batched (dequant) path, broadcast, get_rows, experts
+    {
+        const ggml_type type_a = GGML_TYPE_TQ1_0R_AW;
+        for (int n : {1, 2, 3, 8, 9, 32}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 37, 1, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 70, 4, 3072, {2, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 129, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_get_rows(type_a, 1024, 5, 4, 1, 1, false));
+        for (int n : {1, 9}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 256, n, 2048));
+        }
+    }
+    // TQ1_0 and its packed multi-plane variants
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_X2, GGML_TYPE_TQ1_0_X3, GGML_TYPE_TQ1_0_X4}) {
+        for (int n : {1, 2, 3, 8, 9, 32}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, n, 512, {1, 1}, {1, 1}));
+        }
+        for (int n : {1, 3}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 37, n, 1280, {1, 1}, {1, 1}));
+        }
+        // mat-vec with batch broadcast, odd number of 256-groups
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 70, 4, 768, {2, 1}, {1, 1}));
+        test_cases.emplace_back(new test_get_rows(type_a, 512, 5, 4, 1, 1, false));
+        for (int n : {1, 9}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false, 2048, n, 512));
+        }
+        for (int n : {1, 4, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false, 2048, n, 512, 0, false, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, true, 512, 3, 1536));
+    }
+    // int8 matmul of the ternary types: partial tiles in m and n, odd block count in k
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_X2, GGML_TYPE_TQ1_0_X3, GGML_TYPE_TQ1_0_X4}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200, 67, 768, {2, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 200, 67, 768));
+    }
+    // ternary types with repeated expert ids within a row (sparse expert planes send every expert without a
+    // plane to the same slot): mat-vec (n <= 8) and batched (n > 8) paths. These types take neither the MMQ nor
+    // the MMF path, so they are not affected by [TAG_MUL_MAT_ID_DUPLICATE_ID].
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_X2, GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0R_1024_X3}) {
+        const int64_t k = ggml_blck_size(type_a) == 256 ? 512 : 2048;
+        for (int n : {1, 8, 9, 33}) {
+            test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 16, 8, false, 256, n, k));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 16, 8, true, 256, 17, k));
+    }
+
+    // ternary types, int8 MMQ path: batches above 64 (several column tiles), partial tiles in m and n, batch
+    // broadcast, skipped slots (id -1) and repeated experts within a token
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_X2, GGML_TYPE_TQ1_0_X3, GGML_TYPE_TQ1_0_X4,
+                             GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0R_1024_X2, GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4}) {
+        const int64_t k = ggml_blck_size(type_a) == 256 ? 768 : 2048;
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 129, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200, 300, k, {2, 1}, {1, 1}));
+        for (int n : {9, 65, 129}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false, 512, n, k, 0, false, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 200, 300, k));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true, 256, 129, k, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 16, 8, false, 256, 129, k));
+    }
+    // TQ1_0 with k = 512 (two blocks per row, as in the expert down projections): mat-vec with 1 to 8 columns, the
+    // rows per workgroup picked by shape, and an expert row count that leaves a partial last workgroup
+    for (int n : {1, 2, 3, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 2048, n, 512, {1, 1}, {1, 1}));
+    }
+    for (int n : {1, 3, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 64, 8, false, 2048, n, 512));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 64, 8, true, 2048, 5, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 16, 8, false, 2044, 1, 512));
+    for (int n : {1, 3}) { // skipped slots (negative ids)
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 8, 2, false, 2048, n, 512, 0, false, true));
+    }
+    // TQ1_0 and TQ1_0_X2 mat-vec with the 2, 4 and 8 (default) rows per workgroup variants on GPUs with 32 to 40
+    // compute units (m = 2048 above takes 1 row), the default one with a partial last workgroup
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_X2}) {
+        for (int64_t m : {4096, 8192, 16388}) {
+            for (int n : {1, 3}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 512, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, n, 2048, {1, 1}, {1, 1}));
@@ -11550,6 +11903,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // per-expert base offset, which k == 256 alone leaves untested
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 2048, 1, 512, 0, false, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 2048, 64, 512, 0, false, true));
+    // residual expert planes fused into the expert matmul (second K pass over W2[map[e]])
+    for (int n : {1, 9, 64}) {
+        test_cases.emplace_back(new test_mul_mat_id_res(GGML_TYPE_TQ1_0R_1024, 16, 4, 5, true,  256, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_res(GGML_TYPE_TQ1_0,       16, 4, 5, false, 512, n,  512));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_res(GGML_TYPE_TQ1_0R_1024, 16, 4, 5, false, 200, 67, 3072));
+    // model shapes: 256 experts, 8 used, 105 residual planes, 512 tokens
+    test_cases.emplace_back(new test_mul_mat_id_res(GGML_TYPE_TQ1_0R_1024, 256, 8, 105, true,  512, 512, 2048));
+    test_cases.emplace_back(new test_mul_mat_id_res(GGML_TYPE_TQ1_0,       256, 8, 105, false, 2048, 512, 512));
+    // ADD(y, MUL_MAT_ID) of the residual expert planes, fused into the batched int8 matmul (accumulate)
+    for (bool skip : {false, true}) {
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_TQ1_0R_1024, GGML_TYPE_F32, 16, 4, false, 256, 64, 2048, 2, false, skip));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_TQ1_0,       GGML_TYPE_F32, 16, 4, false, 256, 64,  512, 2, false, skip));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_TQ1_0R_1024, GGML_TYPE_F32, 16, 4, true,  256, 64, 2048, 2, false, skip));
+    }
 
     // TODO: disabled until CUDA backend support is added [TAG_MUL_MAT_ID_DUPLICATE_ID]
 #if 0
@@ -12623,6 +12993,49 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // ternary MoE prompt processing (Qwen3.5-35B-A3B shapes, 512 tokens): experts, dense packed planes, Q4_K reference
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512, 512, 2048));
+    }
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0_X3, GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, 512, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, 512, 2048, {1, 1}, {1, 1}));
+    }
+    // dense packed-plane shapes of the 35B-A3B ternary models (attention, shared experts, ssm_out)
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, 512, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 512, 2048, {1, 1}, {1, 1}));
+    }
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_Q4_K}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 512, 512));
+    }
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4, GGML_TYPE_Q4_K}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, 512, 2048, {1, 1}, {1, 1}));
+    }
+
+    // ternary MoE token generation (batch 1) with the experts on the CPU (-ncmoe): gate/up 2048->512 with the
+    // activation broadcast to the 8 used experts, down 512->2048 with one activation row per used expert
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_X2, GGML_TYPE_TQ1_0_X3, GGML_TYPE_TQ1_0_X4,
+                             GGML_TYPE_TQ1_0R_1024, GGML_TYPE_TQ1_0R_1024_X2, GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4,
+                             GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true,  512,  1, 2048));
+        if (ggml_blck_size(type_a) <= 512) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));
+        }
+    }
+
+    // token generation (batch 1) dense shapes of the 35B-A3B models: qkv, attn gate, ssm_out/attn_output,
+    // shared expert gate/up and down, output head
+    for (ggml_type type_a : {GGML_TYPE_TQ1_0R_1024_X3, GGML_TYPE_TQ1_0R_1024_X4, GGML_TYPE_TQ1_0_X3, GGML_TYPE_TQ1_0_X4,
+                             GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{8192, 2048}, {4096, 2048}, {2048, 4096}, {512, 2048}, {2048, 512}, {248320, 2048}}) {
+            if (mk.second % ggml_blck_size(type_a) != 0) {
+                continue;
+            }
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+        }
+    }
 
     // delta-net conv input: conv state followed by the transposed qkv of the ubatch
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, 512, 0, 16));
@@ -13750,7 +14163,8 @@ int main(int argc, char ** argv) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
         if (ggml_backend_set_n_threads_fn) {
-            ggml_backend_set_n_threads_fn(backend.get(), std::max<int>(1, N_THREADS/2));
+            const char * nt_env = getenv("GGML_TEST_N_THREADS");
+            ggml_backend_set_n_threads_fn(backend.get(), nt_env ? std::max(1, atoi(nt_env)) : std::max<int>(1, N_THREADS/2));
         }
 
         size_t free, total;  // NOLINT

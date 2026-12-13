@@ -64,6 +64,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t accumulate;   // mul_mmq_cm1.comp: add the result to dst instead of overwriting it
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -149,6 +150,22 @@ struct vk_op_push_constants {
     float param2;
     float param3;
     float param4;
+};
+
+// online Kronecker rotation and per-row shift
+struct vk_op_kron_rot_push_constants {
+    uint32_t n1, n2, nblk, nitems, split;
+    uint32_t ne01, ne02;
+    uint32_t nb01, nb02, nb03;
+    uint32_t x_off, r1_off, r2_off, d_off;
+};
+
+struct vk_op_row_shift_push_constants {
+    uint32_t N, K, nrows, ne1, ne2;
+    uint32_t y_nb1, y_nb2, y_nb3;
+    uint32_t x_ne1, x_ne2, x_ne3, x_nb1, x_nb2, x_nb3;
+    uint32_t m_ne1, m_ne2, m_ne3, m_nb1, m_nb2, m_nb3;
+    uint32_t y_off, m_off, x_off, d_off;
 };
 
 struct vk_op_fwht_push_constants {

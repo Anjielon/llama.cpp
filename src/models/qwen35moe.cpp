@@ -1,6 +1,61 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+// optional extra planes and low-rank residual of one dense projection: y += W2 x + W3 x + W4 x (+ B (A x)).
+// Nothing is added when the file has none of them.
+static ggml_tensor * add_proj_extra(const llm_graph_context & g, ggml_tensor * y, ggml_tensor * x,
+                                    const llama_proj_extra & e) {
+    for (int p = 0; p < 3; ++p) {
+        if (e.plane[p]) {
+            y = ggml_add(g.ctx0, y, g.build_lora_mm(e.plane[p], x));
+        }
+    }
+    if (e.lr_a && e.lr_b) {
+        ggml_tensor * ax = ggml_mul_mat(g.ctx0, e.lr_a, x);
+        if (e.lr_a2) {
+            ax = ggml_add(g.ctx0, ax, ggml_mul_mat(g.ctx0, e.lr_a2, x));
+        }
+        ggml_tensor * r = ggml_mul_mat(g.ctx0, e.lr_b, ax);
+        if (e.lr_b2) {
+            r = ggml_add(g.ctx0, r, ggml_mul_mat(g.ctx0, e.lr_b2, ax));
+        }
+        y = ggml_add(g.ctx0, y, r);
+    }
+    return y;
+}
+
+static bool has_proj_extra(const llama_proj_extra & e) {
+    return e.plane[0] || e.plane[1] || e.plane[2] || e.lr_a;
+}
+
+// residual planes of the routed experts of a layer (null pointers when the file has none)
+static llm_moe_exps2 layer_moe_exps2(const llama_layer & layer) {
+    llm_moe_exps2 exps2;
+    exps2.up       = layer.ffn_up_exps2;
+    exps2.gate     = layer.ffn_gate_exps2;
+    exps2.down     = layer.ffn_down_exps2;
+    exps2.up_map   = layer.ffn_up_exps2_map;
+    exps2.gate_map = layer.ffn_gate_exps2_map;
+    exps2.down_map = layer.ffn_down_exps2_map;
+    return exps2;
+}
+
+// all optional expert planes of a layer: second and third planes and the shared-basis low-rank branches
+static llm_moe_exps2 layer_moe_exps2_all(const llama_layer & layer) {
+    llm_moe_exps2 x = layer_moe_exps2(layer);
+    x.up3   = layer.ffn_up_exps3;   x.up3_map   = layer.ffn_up_exps3_map;
+    x.gate3 = layer.ffn_gate_exps3; x.gate3_map = layer.ffn_gate_exps3_map;
+    x.down3 = layer.ffn_down_exps3; x.down3_map = layer.ffn_down_exps3_map;
+    if (layer.ffn_lr_v) {   // one basis shared by gate and up
+        x.up_lr_d[0]   = layer.ffn_lr_v; x.up_lr_c[0]   = layer.ffn_up_exps_lr;
+        x.gate_lr_d[0] = layer.ffn_lr_v; x.gate_lr_c[0] = layer.ffn_gate_exps_lr;
+    }
+    // an own basis for gate and for up
+    x.up_lr_d[1]   = layer.ffn_up_lrd;   x.up_lr_c[1]   = layer.ffn_up_lrc;
+    x.gate_lr_d[1] = layer.ffn_gate_lrd; x.gate_lr_c[1] = layer.ffn_gate_lrc;
+    return x;
+}
+
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -42,7 +97,20 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
+    // optional tensors of the ternary-plane extensions: created only when the file has them (a model built without
+    // a file, as in test-llama-archs, would otherwise create every one of them)
+    auto create_if_in_file = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+        return ml.get_tensor_meta(name.str().c_str()) ? create_tensor(name, ne, TENSOR_NOT_REQUIRED) : nullptr;
+    };
+
     // output
+    // optional extra planes of the embedding and of the head
+    tok_embd2 = create_if_in_file(tn(LLM_TENSOR_TOKEN_EMBD2, "weight"), { n_embd, n_vocab });
+    tok_embd3 = create_if_in_file(tn(LLM_TENSOR_TOKEN_EMBD3, "weight"), { n_embd, n_vocab });
+    output2   = create_if_in_file(tn(LLM_TENSOR_OUTPUT2,     "weight"), { n_embd, n_vocab });
+    output3   = create_if_in_file(tn(LLM_TENSOR_OUTPUT3,     "weight"), { n_embd, n_vocab });
+    output4   = create_if_in_file(tn(LLM_TENSOR_OUTPUT4,     "weight"), { n_embd, n_vocab });
+
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
     output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
 
@@ -50,6 +118,32 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
+
+    // optional: planes 2-4 and the low-rank residual (A [n_in, RP], B [RP, n_out], RP read from the file)
+    auto load_extra = [&](llama_proj_extra & x, const llm_tensor (&t)[7], int il, int64_t n_in, int64_t n_out) {
+        for (int p = 0; p < 3; ++p) {
+            x.plane[p] = create_if_in_file(tn(t[p], "weight", il), { n_in, n_out });
+        }
+        const ggml_tensor * meta = ml.get_tensor_meta(tn(t[3], "weight", il).str().c_str());
+        if (meta == nullptr) {
+            return;
+        }
+        const int64_t rp = meta->ne[1];
+        x.lr_a  = create_tensor(tn(t[3], "weight", il), { n_in, rp }, 0);
+        x.lr_b  = create_tensor(tn(t[4], "weight", il), { rp, n_out }, 0);
+        x.lr_a2 = create_tensor(tn(t[5], "weight", il), { n_in, rp }, TENSOR_NOT_REQUIRED);
+        x.lr_b2 = create_tensor(tn(t[6], "weight", il), { rp, n_out }, x.lr_a2 ? 0 : TENSOR_NOT_REQUIRED);
+        if (x.lr_b2 && !x.lr_a2) {
+            throw std::runtime_error(tn(t[6], "weight", il).str() + ": second B plane without a second A plane");
+        }
+    };
+#define PROJ_EXTRA(B) { LLM_TENSOR_##B##2, LLM_TENSOR_##B##3, LLM_TENSOR_##B##4, \
+                        LLM_TENSOR_##B##_LRA, LLM_TENSOR_##B##_LRB, LLM_TENSOR_##B##_LRA2, LLM_TENSOR_##B##_LRB2 }
+    static const llm_tensor t_q[7] = PROJ_EXTRA(ATTN_Q), t_k[7] = PROJ_EXTRA(ATTN_K), t_v[7] = PROJ_EXTRA(ATTN_V),
+        t_o[7] = PROJ_EXTRA(ATTN_OUT), t_qkv[7] = PROJ_EXTRA(ATTN_QKV), t_gate[7] = PROJ_EXTRA(ATTN_GATE),
+        t_ssm[7] = PROJ_EXTRA(SSM_OUT), t_sg[7] = PROJ_EXTRA(FFN_GATE_SHEXP), t_su[7] = PROJ_EXTRA(FFN_UP_SHEXP),
+        t_sd[7] = PROJ_EXTRA(FFN_DOWN_SHEXP);
+#undef PROJ_EXTRA
 
     auto load_block_trunk = [&](int il, int flags) {
         auto & layer = layers[il];
@@ -73,6 +167,10 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
             // Attention layers
             create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_embd_head_k * n_head, n_embd }, flags);
+            load_extra(layer.x_wq, t_q, il, n_embd, n_embd_head_k * n_head * 2);
+            load_extra(layer.x_wk, t_k, il, n_embd, n_embd_k_gqa);
+            load_extra(layer.x_wv, t_v, il, n_embd, n_embd_v_gqa);
+            load_extra(layer.x_wo, t_o, il, n_embd_head_k * n_head, n_embd);
 
             // Q/K normalization for attention layers
             layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
@@ -89,18 +187,65 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
             layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", il), { n_embd, n_v_heads }, flags);
             layer.ssm_norm       = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", il), { head_v_dim }, flags);
             layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", il), { value_dim, n_embd }, flags);
+            load_extra(layer.x_wqkv,      t_qkv,  il, n_embd, key_dim * 2 + value_dim);
+            load_extra(layer.x_wqkv_gate, t_gate, il, n_embd, value_dim);
+            load_extra(layer.x_ssm_out,   t_ssm,  il, value_dim, n_embd);
         }
 
         // Routed experts
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        create_tensor_exps2(layer, il, n_embd, n_ff_exp, n_expert, flags);
+
+        // optional: biases learned by the light QAT (router logits, routed output), third expert plane
+        // (map: any subset; no map: prefix of ne[2] experts), shared-basis low-rank expert branches
+        layer.ffn_gate_inp_b  = create_if_in_file(tn(LLM_TENSOR_FFN_GATE_INP,  "bias", il), { n_expert });
+        layer.ffn_down_exps_b = create_if_in_file(tn(LLM_TENSOR_FFN_DOWN_EXPS, "bias", il), { n_embd, n_expert });
+        auto load_p3 = [&](llm_tensor tw, llm_tensor tm, int64_t ne0, int64_t ne1, ggml_tensor *& w, ggml_tensor *& map) {
+            const ggml_tensor * meta = ml.get_tensor_meta(tn(tw, "weight", il).str().c_str());
+            if (meta == nullptr) {
+                // decide on the file contents, not on create_tensor: a model built without a file creates every
+                // optional tensor
+                if (ml.get_tensor_meta(tn(tm, il).str().c_str()) != nullptr) {
+                    throw std::runtime_error(tn(tm, il).str() + ": found without " + tn(tw, "weight", il).str());
+                }
+                return;
+            }
+            map = create_tensor(tn(tm, il), { 1, n_expert }, TENSOR_NOT_REQUIRED);
+            if (meta->ne[2] < 1 || meta->ne[2] > n_expert) {
+                throw std::runtime_error(format("%s: %lld slots, expected 1..%lld", tn(tw, "weight", il).str().c_str(),
+                            (long long) meta->ne[2], (long long) n_expert));
+            }
+            w = create_tensor(tn(tw, "weight", il), { ne0, ne1, meta->ne[2] }, 0);
+        };
+        load_p3(LLM_TENSOR_FFN_GATE_EXPS3, LLM_TENSOR_FFN_GATE_EXPS3_MAP, n_embd, n_ff_exp, layer.ffn_gate_exps3, layer.ffn_gate_exps3_map);
+        load_p3(LLM_TENSOR_FFN_UP_EXPS3,   LLM_TENSOR_FFN_UP_EXPS3_MAP,   n_embd, n_ff_exp, layer.ffn_up_exps3,   layer.ffn_up_exps3_map);
+        load_p3(LLM_TENSOR_FFN_DOWN_EXPS3, LLM_TENSOR_FFN_DOWN_EXPS3_MAP, n_ff_exp, n_embd, layer.ffn_down_exps3, layer.ffn_down_exps3_map);
+        for (int gu = 0; gu < 2; ++gu) {   // own basis per gate/up: D [n_embd, r], C [r, n_ff_exp, n_expert]
+            const llm_tensor td = gu == 0 ? LLM_TENSOR_FFN_GATE_LRD : LLM_TENSOR_FFN_UP_LRD;
+            const llm_tensor tc = gu == 0 ? LLM_TENSOR_FFN_GATE_LRC : LLM_TENSOR_FFN_UP_LRC;
+            if (const ggml_tensor * md = ml.get_tensor_meta(tn(td, "weight", il).str().c_str())) {
+                const int64_t r = md->ne[1];
+                (gu == 0 ? layer.ffn_gate_lrd : layer.ffn_up_lrd) = create_tensor(tn(td, "weight", il), { n_embd, r }, 0);
+                (gu == 0 ? layer.ffn_gate_lrc : layer.ffn_up_lrc) = create_tensor(tn(tc, "weight", il), { r, n_ff_exp, n_expert }, 0);
+            }
+        }
+        if (const ggml_tensor * mv = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_LR_V, "weight", il).str().c_str())) {   // one basis V shared by gate and up
+            const int64_t k = mv->ne[1];
+            layer.ffn_lr_v         = create_tensor(tn(LLM_TENSOR_FFN_LR_V,         "weight", il), { n_embd, k }, 0);
+            layer.ffn_gate_exps_lr = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_LR, "weight", il), { k, n_ff_exp, n_expert }, TENSOR_NOT_REQUIRED);
+            layer.ffn_up_exps_lr   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_LR,   "weight", il), { k, n_ff_exp, n_expert }, TENSOR_NOT_REQUIRED);
+        }
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
+        load_extra(layer.x_gate_shexp, t_sg, il, n_embd, n_ff_shexp);
+        load_extra(layer.x_up_shexp,   t_su, il, n_embd, n_ff_shexp);
+        load_extra(layer.x_down_shexp, t_sd, il, n_ff_shexp, n_embd);
     };
 
     auto load_block_mtp = [&](int il) {
@@ -122,6 +267,7 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, mtp_flags);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, mtp_flags);
         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, mtp_flags);
+        create_tensor_exps2(layer, il, n_embd, n_ff_exp, n_expert, mtp_flags);
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, mtp_flags);
@@ -165,7 +311,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = build_inp_embd(model.tok_embd, 1.0f, model.tok_embd2, model.tok_embd3);
 
     cb(inpL, "model.input_embed", -1);
 
@@ -240,7 +386,13 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     res->t_embd = cur;
 
     // LM head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    {
+        ggml_tensor * h = cur;
+        cur = build_lora_mm(model.output, h, model.output_s);
+        if (model.output2) { cur = ggml_add(ctx0, cur, build_lora_mm(model.output2, h)); }
+        if (model.output3) { cur = ggml_add(ctx0, cur, build_lora_mm(model.output3, h)); }
+        if (model.output4) { cur = ggml_add(ctx0, cur, build_lora_mm(model.output4, h)); }
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -253,10 +405,12 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    qkv_mixed = add_proj_extra(*this, qkv_mixed, input, model.layers[il].x_wqkv);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    z = add_proj_extra(*this, z, input, model.layers[il].x_wqkv_gate);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -290,6 +444,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
             n_embd_head,     n_head_kv,
             n_embd_head,     n_head_kv,
             il, false);
+    Qcur_full = add_proj_extra(*this, Qcur_full, cur, model.layers[il].x_wq);
+    Kcur      = add_proj_extra(*this, Kcur,      cur, model.layers[il].x_wk);
+    Vcur      = add_proj_extra(*this, Vcur,      cur, model.layers[il].x_wv);
     cb(Qcur_full, "Qcur_full", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
@@ -348,7 +505,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    {
+        ggml_tensor * attn_in = cur;
+        cur = build_lora_mm(model.layers[il].wo, attn_in, model.layers[il].wo_s);
+        cur = add_proj_extra(*this, cur, attn_in, model.layers[il].x_wo);
+    }
     cb(cur, "attn_output", il);
 
     return cur;
@@ -480,6 +641,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = add_proj_extra(*this, cur, final_output, model.layers[il].x_ssm_out);
     cb(cur, "linear_attn_out", il);
 
     return cur;
@@ -489,7 +651,29 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     // Check if this is an MoE layer
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
-    ggml_tensor * moe_out =
+    const llm_moe_exps2 exps2 = layer_moe_exps2_all(model.layers[il]);
+    const bool has_exps2 = exps2.any();
+
+    ggml_tensor * const gate_inp_b  = model.layers[il].ffn_gate_inp_b;
+    ggml_tensor * const down_exps_b = model.layers[il].ffn_down_exps_b;
+
+    ggml_tensor * moe_out = (gate_inp_b || down_exps_b) ?
+        build_moe_ffn(cur,
+            model.layers[il].ffn_gate_inp, gate_inp_b,
+            model.layers[il].ffn_up_exps, nullptr,
+            model.layers[il].ffn_gate_exps, nullptr,
+            model.layers[il].ffn_down_exps, down_exps_b,
+            nullptr,
+            n_expert, n_expert_used,
+            LLM_FFN_SILU, true,
+            hparams.expert_weights_scale,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            nullptr, model.layers[il].ffn_gate_up_exps, nullptr,
+            model.layers[il].ffn_up_exps_s,
+            model.layers[il].ffn_gate_exps_s,
+            model.layers[il].ffn_down_exps_s,
+            nullptr, nullptr, 1e-5f,
+            has_exps2 ? &exps2 : nullptr) :
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
             model.layers[il].ffn_up_exps,
@@ -503,12 +687,25 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             nullptr, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s);
+            model.layers[il].ffn_down_exps_s,
+            nullptr, nullptr, 1e-5f,
+            has_exps2 ? &exps2 : nullptr);
     cb(moe_out, "ffn_moe_out", il);
 
     // Add shared experts if present - following Qwen3Next reference implementation
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
+        const auto & L = model.layers[il];
+        ggml_tensor * ffn_shexp = nullptr;
+        if (has_proj_extra(L.x_up_shexp) || has_proj_extra(L.x_gate_shexp) || has_proj_extra(L.x_down_shexp)) {
+            // optional: shared expert with extra planes / low-rank residuals, silu(gate) * up, then down
+            ggml_tensor * up = build_lora_mm(L.ffn_up_shexp, cur, L.ffn_up_shexp_s);
+            up = add_proj_extra(*this, up, cur, L.x_up_shexp);
+            ggml_tensor * gt = build_lora_mm(L.ffn_gate_shexp, cur, L.ffn_gate_shexp_s);
+            gt = add_proj_extra(*this, gt, cur, L.x_gate_shexp);
+            ggml_tensor * act = ggml_mul(ctx0, ggml_silu(ctx0, gt), up);
+            ffn_shexp = build_lora_mm(L.ffn_down_shexp, act, L.ffn_down_shexp_s);
+            ffn_shexp = add_proj_extra(*this, ffn_shexp, act, L.x_down_shexp);
+        } else ffn_shexp =
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
                 model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
@@ -575,6 +772,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     ggml_tensor * tok_embd;
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.token) {
+        // same tensor as the main graph: a packed multi-plane type (_X2/_X3/_X4) carries all planes
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
 
         tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
@@ -669,7 +867,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_post_norm", il);
 
-    // MoE FFN — routed experts plus gated shared expert (mirrors qwen35moe).
+    // MoE FFN — routed experts plus gated shared expert (mirrors qwen35moe), with the same residual
+    // expert planes as a trunk block when the file has them
+    const llm_moe_exps2 exps2 = layer_moe_exps2(layer);
+    const bool has_exps2 = exps2.up || exps2.gate || exps2.down;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             layer.ffn_gate_inp,
@@ -684,7 +886,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
             nullptr, layer.ffn_gate_up_exps,
             layer.ffn_up_exps_s,
             layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s);
+            layer.ffn_down_exps_s,
+            nullptr, nullptr, 1e-5f,
+            has_exps2 ? &exps2 : nullptr);
     cb(moe_out, "mtp_ffn_moe_out", il);
 
     if (layer.ffn_up_shexp != nullptr) {
@@ -725,6 +929,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     cb(cur, "mtp_shared_head_norm", -1);
 
+    // shared LM head = the main one, all planes included when it is a packed multi-plane type
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");

@@ -433,7 +433,19 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // 44: unused
+        GGML_TYPE_TQ1_0R_1024    = 45, // ternary, Hadamard-1024 rotated basis, 8 fp16 scales per 1024 (1.75 bpw)
+        // packed multi-plane ternary types: K planes of the base type for the same weights, summed
+        GGML_TYPE_TQ1_0R_1024_X2 = 46,
+        GGML_TYPE_TQ1_0R_1024_X3 = 47,
+        GGML_TYPE_TQ1_0R_1024_X4 = 48,
+        GGML_TYPE_TQ1_0_X2       = 49,
+        GGML_TYPE_TQ1_0_X3       = 50,
+        GGML_TYPE_TQ1_0_X4       = 51,
+        // TQ1_0R_1024 plus one AWSRC residual record per 128-column tile (seeded Hadamard bases, arXiv 2608.23144)
+        GGML_TYPE_TQ1_0R_AW      = 52,
+        GGML_TYPE_PTQ1_0  = 143, // ternary, group 128 (prism-ml); id kept equal to upstream PR #29672
+        GGML_TYPE_COUNT   = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -490,6 +502,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
     // available tensor operations:
@@ -590,6 +603,8 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_KRON_ROT,   // y = (R1 (x) R2) x per block of n1*n2
+        GGML_OP_ROW_SHIFT,  // y + mu (x) sum_k(x)
 
         GGML_OP_UNARY,
 
@@ -2768,6 +2783,27 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // online Kronecker rotation of the activations (arXiv 2606.13054)
+    //   x : F32, ne0 = K, K a multiple of n1*n2 (the rotation repeats over consecutive blocks of n1*n2)
+    //   r1: F16/F32 [n1, n1] (row i = r1[i][*], as a numpy matrix (n1, n1) written to the GGUF)
+    //   r2: F16/F32 [n2, n2]
+    //   y[blk*B + i*n2 + j] = sum_{a,b} r1[i][a] * r2[j][b] * x[blk*B + a*n2 + b]      (B = n1*n2)
+    // i.e. y = (R1 kron R2) x with the row-major index k = a*n2 + b. Output: contiguous F32.
+    GGML_API struct ggml_tensor * ggml_kron_rot(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * r1,
+            struct ggml_tensor  * r2);
+
+    // per-row shift of the asymmetric quantizer W = s*T + mu*1^T
+    //   out[r, i1, i2, i3] = y[r, i1, i2, i3] + mu[r, i1 % mu1, i2 % mu2, i3 % mu3] * sum_k x[k, i1 % x1, i2 % x2, i3 % x3]
+    //   y, mu, x: F32; mu->ne[0] == y->ne[0]; dimensions 1..3 of mu and x broadcast over those of y.
+    GGML_API struct ggml_tensor * ggml_row_shift(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * y,
+            struct ggml_tensor  * mu,
+            struct ggml_tensor  * x);
 
     // custom operators
 

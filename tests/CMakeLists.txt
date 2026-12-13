@@ -351,6 +351,13 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+# evaluators used by the scripts in tests/ternary-planes (see the README there)
+set(LLAMA_TEST_NAME test-eval-logits)
+llama_build(ternary-planes/eval-logits.cpp)
+set(LLAMA_TEST_NAME test-graph-probe)
+llama_build(ternary-planes/graph-probe.cpp)
+unset(LLAMA_TEST_NAME)
+
 llama_build(test-backend-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -368,6 +375,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-kron-rot.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-ptq1_0-element-map.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)

@@ -259,10 +259,12 @@ struct vk_matmul_pipeline_key {
     ggml_type type_b;
     bool mul_mat_id;
     bool f16acc;
+    bool res = false;   // MUL_MAT_ID with the residual expert plane fused in (mul_mmq_cm1.comp, MUL_MAT_ID_RES)
+    bool bk64 = false;  // float mul_mm of the packed TQ1_0R_1024 planes with BK = 64 (large M)
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, res, bk64)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.res, o.bk64);
     }
 };
 
@@ -791,10 +793,19 @@ struct vk_device_struct {
     vk_pipeline pipeline_quantize_q8_1_x4;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_rot_y_tq1_0r_1024_f32; // activation rotation of the TQ1_0R_1024 types
+    vk_pipeline pipeline_rot_y_tq1_0r_1024_f16; // same, f16 output
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // TQ1_0R_1024 mat-vec pipelines with fewer rows per workgroup than the default one, keyed by the default
+    // pipeline (slot i = 1 << i rows)
+    std::unordered_map<const vk_pipeline_struct *, std::array<vk_pipeline, 4>> pipeline_dmmv_tq1r_rows;
+    // int8 variant of the TQ1_0R_1024 mat-vec (GGML_VK_TQ1R_Q8=1), by float pipeline
+    std::unordered_map<const vk_pipeline_struct *, vk_pipeline> pipeline_dmmv_tq1r_q8;
+    vk_pipeline pipeline_rot_q8_tq1r;
+    vk_pipeline pipeline_rot_q8_1_tq1r;  // rotate + quantize to q8_1 x4 for the TQ1_0R_1024 int8 matmul
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -935,6 +946,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[4];
+    vk_pipeline pipeline_kron_rot_f32[2];   // [0] R float, [1] R fp16
+    vk_pipeline pipeline_row_shift_f32;
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
     vk_pipeline pipeline_cumsum_multipass1_f32;
@@ -1098,6 +1111,8 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
+// mul_mat_vec_tq1_0*.comp MUL_MAT_ID: residual expert plane fused in (Fuse0 = W2, Fuse1 = map)
+#define MAT_VEC_FUSION_FLAGS_RES 0x10
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1283,6 +1298,12 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    // MUL_MAT_ID followed by ADD(y, MUL_MAT_ID): the batched int8 matmul accumulates into the ADD output
+    bool fused_mmid_add_acc {};
+    // MUL_MAT_ID, MUL_MAT_ID(residual plane, ids = map[ids]), ADD: one matmul with a second K pass over the plane
+    bool fused_mmid_res {};
+    const ggml_tensor * fused_mmid_res_map {};
+    bool fused_mmid_res_swapped {};   // the residual matmul comes first
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 

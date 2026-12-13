@@ -1,4 +1,7 @@
 #include "llama-model.h"
+#include "llama-kron-rot.h"
+
+#include <unordered_map>
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1365,6 +1368,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_kron_rot_unregister(this);
     for (auto * lora : loras) {
         delete lora;
     }
@@ -1420,6 +1424,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
+    ml.get_key(LLM_KV_EXPERT_RECOVERY_USED_COUNT, hparams.n_rexp_used, false);
+    ml.get_key(LLM_KV_EXPERT_COUNT2,              hparams.n_expert2,   false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
@@ -1734,6 +1740,57 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // call the per-model loading function
         load_arch_tensors(ml);
 
+        // generic pass: optional recovery-expert block next to the routed experts of any MoE architecture
+        // (blk.N.ffn_gate_inp_rexp{,2,3}, ffn_{gate,up,down}_rexp{,2}, ffn_{gate,up,down}_rshexp{,2}); shapes from the
+        // file, n_used from <arch>.expert_recovery_used_count; a GGUF without them loads exactly as before
+        for (int i = 0; i < n_layer_all; ++i) {
+            auto & layer = layers[i];
+            if (!(layer.ffn_down_exps || layer.ffn_gate_up_exps)) {
+                continue;
+            }
+            // older files name the routed recovery experts ffn_{gate,up,down}_rexps{,2}
+            const bool legacy = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_REXP, "weight", i).str().c_str()) == nullptr &&
+                                ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_REXPS, "weight", i).str().c_str()) != nullptr;
+            const ggml_tensor * m_down = ml.get_tensor_meta(tn(legacy ? LLM_TENSOR_FFN_DOWN_REXPS : LLM_TENSOR_FFN_DOWN_REXP, "weight", i).str().c_str());
+            const ggml_tensor * m_r    = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP_REXP, "weight", i).str().c_str());
+            if (!m_down || !m_r) {
+                continue;
+            }
+            const int64_t nr = m_down->ne[2], nf = m_down->ne[0], ne = m_down->ne[1];
+            if (rexp_layers.empty()) {
+                rexp_layers.resize(n_layer_all);
+            }
+            auto & R = rexp_layers[i];
+            const llm_tensor rt[3] = { LLM_TENSOR_FFN_GATE_INP_REXP, LLM_TENSOR_FFN_GATE_INP_REXP2, LLM_TENSOR_FFN_GATE_INP_REXP3 };
+            for (int p = 0; p < 3; ++p) {
+                R.gate_inp[p] = create_tensor(tn(rt[p], "weight", i), { ne, nr }, p == 0 ? 0 : TENSOR_NOT_REQUIRED);
+            }
+            const llm_tensor eg[2] = { legacy ? LLM_TENSOR_FFN_GATE_REXPS : LLM_TENSOR_FFN_GATE_REXP,
+                                       legacy ? LLM_TENSOR_FFN_GATE_REXPS2 : LLM_TENSOR_FFN_GATE_REXP2 };
+            const llm_tensor eu[2] = { legacy ? LLM_TENSOR_FFN_UP_REXPS : LLM_TENSOR_FFN_UP_REXP,
+                                       legacy ? LLM_TENSOR_FFN_UP_REXPS2 : LLM_TENSOR_FFN_UP_REXP2 };
+            const llm_tensor ed[2] = { legacy ? LLM_TENSOR_FFN_DOWN_REXPS : LLM_TENSOR_FFN_DOWN_REXP,
+                                       legacy ? LLM_TENSOR_FFN_DOWN_REXPS2 : LLM_TENSOR_FFN_DOWN_REXP2 };
+            const llm_tensor sg[2] = { LLM_TENSOR_FFN_GATE_RSHEXP, LLM_TENSOR_FFN_GATE_RSHEXP2 };
+            const llm_tensor su[2] = { LLM_TENSOR_FFN_UP_RSHEXP,   LLM_TENSOR_FFN_UP_RSHEXP2 };
+            const llm_tensor sd[2] = { LLM_TENSOR_FFN_DOWN_RSHEXP, LLM_TENSOR_FFN_DOWN_RSHEXP2 };
+            for (int p = 0; p < 2; ++p) {
+                const int f = p == 0 ? 0 : TENSOR_NOT_REQUIRED;
+                R.gate[p]    = create_tensor(tn(eg[p], "weight", i), { ne, nf, nr }, f);
+                R.up[p]      = create_tensor(tn(eu[p], "weight", i), { ne, nf, nr }, f);
+                R.down[p]    = create_tensor(tn(ed[p], "weight", i), { nf, ne, nr }, f);
+                R.sh_gate[p] = create_tensor(tn(sg[p], "weight", i), { ne, nf }, TENSOR_NOT_REQUIRED);
+                R.sh_up[p]   = create_tensor(tn(su[p], "weight", i), { ne, nf }, TENSOR_NOT_REQUIRED);
+                R.sh_down[p] = create_tensor(tn(sd[p], "weight", i), { nf, ne }, TENSOR_NOT_REQUIRED);
+            }
+        }
+        if (!rexp_layers.empty()) {
+            int n = 0;
+            for (const auto & R : rexp_layers) { n += R.present(); }
+            LLAMA_LOG_INFO("%s: recovery experts on %d layers, %u used per token\n", __func__, n,
+                    hparams.n_rexp_used > 0 ? hparams.n_rexp_used : 1u);
+        }
+
         // generic pass: load optional per-tensor/per-expert ".scale" tensors (e.g. NVFP4 scale2)
         // this avoids having to add scale loading to every architecture
         for (int i = 0; i < n_layer_all; ++i) {
@@ -1890,6 +1947,53 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // online Kronecker rotation (arXiv 2606.13054): one generic pass for the side tensors
+    // <stem>.kron_r1 / <stem>.kron_r2 / <stem>.row_mu (see llama-kron-rot.h). No change to the
+    // per-architecture functions: the name of the weight says which llm_tensor they belong to.
+    {
+        static const char * const kron_rot_suffixes[] = { "kron_r1", "kron_r2", "row_mu" };
+        int n_kron_rot = 0;
+        for (const auto & it : ml.weights_map) {
+            const std::string & name = it.first;
+            const char * suf = nullptr;
+            for (const char * sfx : kron_rot_suffixes) {
+                const size_t ls = strlen(sfx);
+                if (name.size() > ls + 1 && name[name.size() - ls - 1] == '.' &&
+                    name.compare(name.size() - ls, ls, sfx) == 0) {
+                    suf = sfx;
+                    break;
+                }
+            }
+            if (suf == nullptr) {
+                continue;
+            }
+            const std::string stem = name.substr(0, name.size() - strlen(suf) - 1);
+            int bid = -1;
+            if (sscanf(stem.c_str(), "blk.%d.", &bid) != 1) {
+                bid = -1;
+            }
+            llm_tensor tid;
+            if (!llm_tensor_from_stem(stem, bid, tid)) {
+                throw std::runtime_error(format("kron_rot: tensor '%s' has no known weight ('%s')", name.c_str(), stem.c_str()));
+            }
+            const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+            GGML_ASSERT(meta != nullptr);
+            if (ggml_n_dims(meta) <= 1) {
+                create_tensor(tn(tid, suf, bid), { meta->ne[0] }, 0);
+            } else {
+                create_tensor(tn(tid, suf, bid), { meta->ne[0], meta->ne[1] }, 0);
+            }
+            n_kron_rot++;
+        }
+        if (n_kron_rot > 0) {
+            const int kv = gguf_find_key(ml.metadata, "kron_rot.version");
+            if (kv < 0) {
+                LLAMA_LOG_WARN("%s: kron_rot: %d rotation tensors but the key kron_rot.version is missing\n", __func__, n_kron_rot);
+            }
+            LLAMA_LOG_INFO("%s: kron_rot: loaded %d rotation/shift tensors\n", __func__, n_kron_rot);
+        }
+    }
+
     ml.done_getting_tensors();
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
@@ -1907,6 +2011,68 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+        }
+    }
+
+    // online Kronecker rotation: bind every weight to its rotation (and planes 2-4 to the one of the base weight)
+    {
+        std::unordered_map<std::string, ggml_tensor *> by_name;
+        for (auto & [n, t] : tensors_by_name) {
+            by_name[n] = t;
+        }
+        int n_base = 0, n_plane = 0, n_mu = 0;
+        for (auto & [n, t] : tensors_by_name) {
+            static const std::string wsuf = ".weight";
+            if (n.size() <= wsuf.size() || n.compare(n.size() - wsuf.size(), wsuf.size(), wsuf) != 0) {
+                continue;
+            }
+            std::string stem = n.substr(0, n.size() - wsuf.size());
+            bool plane = false;
+            auto r1 = by_name.find(stem + ".kron_r1");
+            if (r1 == by_name.end() && !stem.empty() && stem.back() >= '2' && stem.back() <= '4') {
+                const std::string base = stem.substr(0, stem.size() - 1);
+                r1 = by_name.find(base + ".kron_r1");
+                if (r1 != by_name.end()) {
+                    stem  = base;
+                    plane = true;
+                }
+            }
+            if (r1 == by_name.end()) {
+                continue;
+            }
+            auto r2 = by_name.find(stem + ".kron_r2");
+            if (r2 == by_name.end()) {
+                throw std::runtime_error(format("kron_rot: '%s.kron_r1' without '%s.kron_r2'", stem.c_str(), stem.c_str()));
+            }
+            const int64_t n1 = r1->second->ne[0];
+            const int64_t n2 = r2->second->ne[0];
+            if (r1->second->ne[1] != n1 || r2->second->ne[1] != n2 || t->ne[0] % (n1 * n2) != 0) {
+                throw std::runtime_error(format("kron_rot: '%s': rotation %lldx%lld kron %lldx%lld not compatible with K = %lld",
+                    n.c_str(), (long long) r1->second->ne[0], (long long) r1->second->ne[1],
+                    (long long) r2->second->ne[0], (long long) r2->second->ne[1], (long long) t->ne[0]));
+            }
+            llama_kron_rot tw;
+            tw.r1 = r1->second;
+            tw.r2 = r2->second;
+            if (!plane) {
+                auto mu = by_name.find(stem + ".row_mu");
+                if (mu != by_name.end()) {
+                    const bool ok = mu->second->type == GGML_TYPE_F32 && mu->second->ne[0] == t->ne[1] &&
+                        (mu->second->ne[1] == 1 || mu->second->ne[1] == t->ne[2]);
+                    if (!ok) {
+                        throw std::runtime_error(format("kron_rot: '%s.row_mu' must be F32 [%lld] or [%lld, %lld]",
+                            stem.c_str(), (long long) t->ne[1], (long long) t->ne[1], (long long) t->ne[2]));
+                    }
+                    tw.mu = mu->second;
+                    n_mu++;
+                }
+            }
+            llama_kron_rot_register(this, t, tw);
+            plane ? n_plane++ : n_base++;
+        }
+        if (n_base + n_plane > 0) {
+            LLAMA_LOG_INFO("%s: kron_rot: %d rotated weights (+%d planes that inherit), %d with a per-row shift\n",
+                __func__, n_base, n_plane, n_mu);
         }
     }
 
@@ -2070,8 +2236,45 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (!llama_kron_rot_empty()) {   // equal rotations -> same pair (one node in the graph)
+        const int n_pairs = llama_kron_rot_dedupe(this);
+        LLAMA_LOG_INFO("%s: kron_rot: %d distinct rotations\n", __func__, n_pairs);
+    }
+
     load_tensors_hadamard();
 
+    // residual expert planes: the maps of a layer are often equal, sharing the tensor lets the graph share mask and ids
+    for (auto & layer : layers) {
+        ggml_tensor * maps[3] = { layer.ffn_up_exps2_map, layer.ffn_gate_exps2_map, layer.ffn_down_exps2_map };
+        ggml_tensor * first = nullptr;
+        std::vector<float> a, b;
+        for (ggml_tensor * m : maps) {
+            if (!m) {
+                continue;
+            }
+            if (!first) {
+                first = m;
+                a.resize(ggml_nelements(first));
+                ggml_backend_tensor_get(first, a.data(), 0, ggml_nbytes(first));
+                continue;
+            }
+            if (ggml_nelements(m) != ggml_nelements(first)) {
+                first = nullptr;
+                break;
+            }
+            b.resize(ggml_nelements(m));
+            ggml_backend_tensor_get(m, b.data(), 0, ggml_nbytes(m));
+            if (memcmp(a.data(), b.data(), ggml_nbytes(m)) != 0) {
+                first = nullptr;
+                break;
+            }
+        }
+        if (first) {
+            if (layer.ffn_up_exps2_map)   { layer.ffn_up_exps2_map   = first; }
+            if (layer.ffn_gate_exps2_map) { layer.ffn_gate_exps2_map = first; }
+            if (layer.ffn_down_exps2_map) { layer.ffn_down_exps2_map = first; }
+        }
+    }
     return true;
 }
 
@@ -2176,6 +2379,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
+                "nextn.eh_proj", // MTP: built through build_lora_mm (qwen35/qwen35moe graph_mtp), reads the transformed input
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
@@ -2274,6 +2478,12 @@ void llama_model_base::load_tensors_hadamard() {
                 }
             }
             if (weight == nullptr) {
+                // a listed weight of a nextn (MTP) layer that was not loaded (load_mtp == false): no graph reads it
+                int il = -1;
+                if (sscanf(weight_name.c_str(), "blk.%d.", &il) == 1 && il >= (int) hparams.n_layer() &&
+                    il < (int) hparams.n_layer_all) {
+                    continue;
+                }
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
             }
             if (weight->ne[0] % block_size != 0) {
@@ -3918,6 +4128,50 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
     }
+}
+
+void llama_model_base::create_tensor_exps2(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
+    const int opt = TENSOR_NOT_REQUIRED | (flags & TENSOR_SKIP);
+
+    auto load = [&](llm_tensor t_w, llm_tensor t_map, int64_t ne0, int64_t ne1, ggml_tensor *& w, ggml_tensor *& map) {
+        const std::string name_w   = tn(t_w, "weight", bid).str();
+        const std::string name_map = tn(t_map, bid).str();
+
+        const ggml_tensor * meta_w   = ml->get_tensor_meta(name_w.c_str());
+        const ggml_tensor * meta_map = ml->get_tensor_meta(name_map.c_str());
+
+        if (meta_w == nullptr) {
+            if (meta_map != nullptr) {
+                throw std::runtime_error(format("%s: found without %s", name_map.c_str(), name_w.c_str()));
+            }
+            return;
+        }
+
+        const int64_t n_slots = meta_w->ne[2];
+        if (n_slots < 1 || n_slots > n_expert_) {
+            throw std::runtime_error(format("%s: %lld slots, expected 1..%lld", name_w.c_str(), (long long) n_slots, (long long) n_expert_));
+        }
+        // files without a map: an unmapped plane is the prefix of the first <arch>.expert_count2 experts
+        const bool prefix = meta_map == nullptr && hparams.n_expert2 > 0 && n_slots == (int64_t) hparams.n_expert2;
+        if (meta_map == nullptr && n_slots != n_expert_ && !prefix) {
+            throw std::runtime_error(format("%s: covers %lld of %lld experts but %s is missing",
+                        name_w.c_str(), (long long) n_slots, (long long) n_expert_, name_map.c_str()));
+        }
+        if (meta_map != nullptr && meta_map->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("%s: expected type f32, got %s", name_map.c_str(), ggml_type_name(meta_map->type)));
+        }
+
+        ggml_tensor * t  = create_tensor(tn(t_w, "weight", bid), {ne0, ne1, n_slots}, opt);
+        ggml_tensor * tm = meta_map ? create_tensor(tn(t_map, bid), {1, n_expert_}, opt) : nullptr;
+        if (!(flags & TENSOR_SKIP)) {
+            w   = t;
+            map = tm;
+        }
+    };
+
+    load(LLM_TENSOR_FFN_GATE_EXPS2, LLM_TENSOR_FFN_GATE_EXPS2_MAP, n_embd_, n_ff_,   layer.ffn_gate_exps2, layer.ffn_gate_exps2_map);
+    load(LLM_TENSOR_FFN_UP_EXPS2,   LLM_TENSOR_FFN_UP_EXPS2_MAP,   n_embd_, n_ff_,   layer.ffn_up_exps2,   layer.ffn_up_exps2_map);
+    load(LLM_TENSOR_FFN_DOWN_EXPS2, LLM_TENSOR_FFN_DOWN_EXPS2_MAP, n_ff_,   n_embd_, layer.ffn_down_exps2, layer.ffn_down_exps2_map);
 }
 
 void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,

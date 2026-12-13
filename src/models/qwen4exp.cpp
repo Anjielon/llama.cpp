@@ -213,8 +213,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
-        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+        // placed with --override-tensor (e.g. on the GPU): one tensor per hash head, since the whole table can exceed
+        // the largest buffer a device allocates (20 GiB at Q8_0 for Qwen4-35B-A3B); otherwise read lazily on the host
+        bool ple_split = ml.get_weight(ple_name.c_str()) != nullptr && ml.has_buft_override(ple_name);
+        for (uint32_t h = 0; ple_split && h + 1 < hparams.ple_n_heads; ++h) {
+            ple_split = hparams.ple_head_offsets[h + 1] == hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h];
+        }
+        if (ple_split) {
+            static const auto suffixes = [] {
+                std::vector<std::string> result;
+                for (int h = 0; h < LLAMA_MAX_PLE_HEADS; ++h) {
+                    result.push_back("weight.h" + std::to_string(h));
+                }
+                return result;
+            }();
+            std::vector<int64_t>     starts;
+            std::vector<std::string> names;
+            for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                starts.push_back(hparams.ple_head_offsets[h]);
+                names.push_back(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, suffixes[h].c_str()).str());
+            }
+            starts.push_back((int64_t) hparams.ple_head_offsets[hparams.ple_n_heads - 1] +
+                             hparams.ple_head_vocab_sizes[hparams.ple_n_heads - 1]);
+            ml.split_weight_rows(ple_name, starts, names);
+            for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                per_layer_tok_embd_heads.push_back(create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, suffixes[h].c_str()),
+                                                                 { hparams.ple_head_dim, (int64_t) hparams.ple_head_vocab_sizes[h] }, 0));
+            }
+        } else {
+            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                               { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+        }
     }
 
     auto load_block = [&](int il, int flags) {
@@ -1342,6 +1371,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
+    const bool split = !model.per_layer_tok_embd_heads.empty();
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1375,8 +1405,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             const int64_t base = (n - 2) * per_gram;
             for (int64_t g = 0; g < per_gram; ++g) {
                 const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+                if (split) {
+                    // one table per head: the row within the head, heads laid out slowest
+                    idx[h_i * n_tokens + i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i]);
+                } else {
+                    idx[i * n_heads + h_i] =
+                        (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+                }
             }
         }
     }
@@ -1462,7 +1497,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = nullptr;
+    if (!model.per_layer_tok_embd_heads.empty()) {
+        // Gather independently and join adjacent groups without repeatedly copying the whole prefix.
+        ggml_tensor * parts[LLAMA_MAX_PLE_HEADS];
+        for (int64_t h = 0; h < n_heads; ++h) {
+            ggml_tensor * ids = ggml_view_1d(ctx0, rows, n_tokens, h * n_tokens * ggml_element_size(rows));
+            ggml_tensor * e   = ggml_get_rows(ctx0, model.per_layer_tok_embd_heads[h], ids);
+            parts[h] = ggml_reshape_3d(ctx0, e, hparams.ple_head_dim, 1, n_tokens);
+        }
+        for (int64_t count = n_heads; count > 1; count = (count + 1) / 2) {
+            for (int64_t h = 0; h < count; h += 2) {
+                parts[h / 2] = h + 1 < count ? ggml_concat(ctx0, parts[h], parts[h + 1], 1) : parts[h];
+            }
+        }
+        emb = parts[0];
+    } else {
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 

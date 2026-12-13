@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string>
+#include <cstring>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -30,6 +31,11 @@ constexpr float MAX_DOT_PRODUCT_ERROR_LOWBIT = 0.04f;
 constexpr float MAX_DOT_PRODUCT_ERROR_FP4 = 0.03f;
 constexpr float MAX_DOT_PRODUCT_ERROR_BINARY = 0.40f;
 constexpr float MAX_DOT_PRODUCT_ERROR_TERNARY = 0.15f;
+// TQ1_0R_1024 rotates each block of 1024 with a Hadamard transform before ternarization; on this smooth
+// low-frequency synthetic signal the rotation does not help and the error is slightly higher than plain
+// TQ1_0 (measured: 0.0095 and 0.193)
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TERNARY_ROT = 0.012f;
+constexpr float MAX_DOT_PRODUCT_ERROR_TERNARY_ROT = 0.25f;
 
 static const char* RESULT_STR[] = {"ok", "FAILED"};
 
@@ -98,8 +104,11 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     std::vector<uint8_t> tmp_q1(bx * nrc);
     std::vector<uint8_t> tmp_q2(by * nrc);
 
+    // some types expect transformed activations (see ggml_type_traits_cpu::from_float_act)
+    const ggml_from_float_t from_act = qfns_cpu->from_float_act ? qfns_cpu->from_float_act : vdot->from_float;
+
     qfns_cpu->from_float(test_data1, tmp_q1.data(), test_size);
-    vdot->from_float(test_data2, tmp_q2.data(), test_size);
+    from_act(test_data2, tmp_q2.data(), test_size);
 
     if (nrc == 1) {
         float result = INFINITY;
@@ -113,7 +122,7 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     // Output layout: s[0]=dot(vx0,vy0), s[1]=dot(vx1,vy0), s[bs]=dot(vx0,vy1), s[bs+1]=dot(vx1,vy1)
     // row and output strides are padded, same as in the mul_mat path
     qfns_cpu->from_float(test_data3, tmp_q1.data() + bx, test_size);
-    vdot->from_float(test_data4, tmp_q2.data() + by, test_size);
+    from_act(test_data4, tmp_q2.data() + by, test_size);
 
     const size_t bs = 16;
     std::vector<float> result(bs + 2, INFINITY);
@@ -337,8 +346,12 @@ static int test_vec_dot_q(bool verbose) {
             const float max_quantization_error =
                 type == GGML_TYPE_Q1_0    ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
                 type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_TQ1_0_X2 || type == GGML_TYPE_TQ1_0_X3 || type == GGML_TYPE_TQ1_0_X4 ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_TQ1_0R_1024 || type == GGML_TYPE_TQ1_0R_1024_X2 || type == GGML_TYPE_TQ1_0R_AW ||
+                type == GGML_TYPE_TQ1_0R_1024_X3 || type == GGML_TYPE_TQ1_0R_1024_X4 ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY_ROT :
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -364,7 +377,11 @@ static int test_vec_dot_q(bool verbose) {
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0
+                : type == GGML_TYPE_TQ1_0R_1024 || type == GGML_TYPE_TQ1_0R_1024_X2 || type == GGML_TYPE_TQ1_0R_AW ||
+                  type == GGML_TYPE_TQ1_0R_1024_X3 || type == GGML_TYPE_TQ1_0R_1024_X4
+                ? MAX_DOT_PRODUCT_ERROR_TERNARY_ROT
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 ||
+                  type == GGML_TYPE_TQ1_0_X2 || type == GGML_TYPE_TQ1_0_X3 || type == GGML_TYPE_TQ1_0_X4 || type == GGML_TYPE_PTQ1_0
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
@@ -426,6 +443,67 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+// Weights that are already ternary with one scale per 128 elements must survive a
+// PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
+static int test_ptq1_0_roundtrip(bool verbose) {
+    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_PTQ1_0);
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_PTQ1_0);
+    static_assert(GGML_TYPE_PTQ1_0 == 143, "published PTQ1_0 tensor type");
+    if (qfns->blck_size != 128 || qfns->type_size != 28 || ggml_blck_size(GGML_TYPE_TQ1_0) != 256) {
+        return 1;
+    }
+
+    int byte_failures = 0;
+    for (int value : {0, 1, -1}) {
+        std::vector<float> block(128, (float) value);
+        std::vector<uint8_t> encoded(28);
+        qfns->from_float_ref(block.data(), encoded.data(), 128);
+        // the scale is a ggml_half in host byte order, so compare against the host encoding of 0 or 1
+        const ggml_fp16_t d = ggml_fp32_to_fp16(value == 0 ? 0.0f : 1.0f);
+        uint8_t d_bytes[2];
+        memcpy(d_bytes, &d, sizeof(d_bytes));
+        for (size_t i = 0; i < encoded.size(); ++i) {
+            const uint8_t expected = i < 24 ? (value == 0 ? 128 : value == 1 ? 255 : 0) :
+                                     i < 26 ? (value == 0 ? 127 : value == 1 ? 253 : 0) :
+                                     d_bytes[i - 26];
+            byte_failures += encoded[i] != expected;
+        }
+    }
+    if (byte_failures || verbose) {
+        printf("ptq1_0 published block bytes:        %s (%d differing bytes)\n", RESULT_STR[byte_failures != 0], byte_failures);
+    }
+
+    const int n_blocks = 64;
+    const int n        = n_blocks * 128;
+
+    std::vector<float>   x(n), y(n);
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PTQ1_0, n));
+
+    uint32_t seed = 1;
+    for (int b = 0; b < n_blocks; b++) {
+        const float scale = 0.25f * (1 + b % 8);
+        for (int i = 0; i < 128; i++) {
+            seed = seed * 1103515245u + 12345u;
+            x[b*128 + i] = scale * (float) ((int) ((seed >> 16) % 3) - 1);
+        }
+        x[b*128 + b % 128] = scale; // keep the block maximum at the scale
+    }
+
+    qfns_cpu->from_float(x.data(), q.data(), n);
+    qfns->to_float(q.data(), y.data(), n);
+
+    int n_diff = 0;
+    for (int i = 0; i < n; i++) {
+        n_diff += x[i] != y[i];
+    }
+
+    const bool failed = n_diff != 0;
+    if (failed || verbose) {
+        printf("%5s ternary round trip:            %s (%d of %d values differ)\n", ggml_type_name(GGML_TYPE_PTQ1_0), RESULT_STR[failed], n_diff, n);
+    }
+    return failed || byte_failures != 0;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -449,6 +527,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_ptq1_0_roundtrip(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

@@ -1,0 +1,57 @@
+#version 450
+
+#include "dequant_head.glsl"
+#include "tq1_0r_1024_common.glsl"
+
+// TQ1_0R_AW to f16/f32: w = S * (1/32) H (d * t + AWSRC tiles), one block of 1024 at a time per workgroup.
+
+#define TQ1R_BLOCKS_PER_WG 16
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_tq1_0r_aw data_a[];};
+layout (binding = 0) readonly buffer AW {uint data_aw[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+#include "tq1_0r_aw_common.glsl"
+
+shared float sh[1024];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint nblk = p.nel / 1024u;
+    const uint blk0 = gl_WorkGroupID.x * TQ1R_BLOCKS_PER_WG;
+
+    for (uint blk = blk0; blk < min(blk0 + TQ1R_BLOCKS_PER_WG, nblk); ++blk) {
+        const uint wb = blk * TQ1AW_WORDS;
+        for (uint e = tid; e < 1024u; e += 256u) {
+            uint bi; bool in_qh; uint t;
+            tq1_0r_1024_locate(e, bi, in_qh, t);
+            const uint qb = in_qh ? uint(data_a[blk].qh[bi]) : uint(data_a[blk].qs[bi]);
+            float v = float(data_a[blk].d[e >> 7]) * tq1_0r_1024_trit(qb, t);
+            const aw_rec r = aw_read(wb, e >> 7);
+            if (r.f != 0.0) {
+                const uint c = e & 127u;
+                v += r.f * aw_value(r, aw_sign_word(r, c >> 5), c);
+            }
+            sh[e] = v * 0.03125; // 1/sqrt(1024)
+        }
+        barrier();
+        for (uint s = 0u; s < 10u; ++s) {
+            const uint len = 1u << s;
+            for (uint pi = tid; pi < 512u; pi += 256u) {
+                const uint i = ((pi >> s) << (s + 1u)) | (pi & (len - 1u));
+                const uint j = i | len;
+                const float u = sh[i];
+                const float w = sh[j];
+                sh[i] = u + w;
+                sh[j] = u - w;
+            }
+            barrier();
+        }
+        for (uint e = tid; e < 1024u; e += 256u) {
+            data_b[blk * 1024u + e] = D_TYPE(tq1_0r_1024_sign(e) * sh[e]);
+        }
+        barrier();
+    }
+}

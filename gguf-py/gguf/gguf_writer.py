@@ -891,6 +891,12 @@ class GGUFWriter:
         else:
             self.add_array(Keys.LLM.EXPERT_USED_COUNT.format(arch=self.arch), count)
 
+    def add_expert_recovery_count(self, count: int) -> None:
+        self.add_uint32(Keys.LLM.EXPERT_RECOVERY_COUNT.format(arch=self.arch), count)
+
+    def add_expert_recovery_used_count(self, count: int) -> None:
+        self.add_uint32(Keys.LLM.EXPERT_RECOVERY_USED_COUNT.format(arch=self.arch), count)
+
     def add_expert_shared_count(self, count: int) -> None:
         self.add_uint32(Keys.LLM.EXPERT_SHARED_COUNT.format(arch=self.arch), count)
 

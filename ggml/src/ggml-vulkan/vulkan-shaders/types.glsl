@@ -304,6 +304,32 @@ struct block_q2_K_packed32
 #define DATA_A_QUANT_K
 #endif
 
+// Packed multi-plane ternary types: a packed block holds PACKED_K blocks of the base type for the same
+// weights, back to back (plane k of packed block b is base block b*PACKED_K + k); the weight is the sum
+// of the planes. The shaders are compiled for the base type with PACKED_K > 1.
+#if defined(DATA_A_TQ1_0R_1024_X2)
+#define DATA_A_TQ1_0R_1024 1
+#define PACKED_K 2
+#elif defined(DATA_A_TQ1_0R_1024_X3)
+#define DATA_A_TQ1_0R_1024 1
+#define PACKED_K 3
+#elif defined(DATA_A_TQ1_0R_1024_X4)
+#define DATA_A_TQ1_0R_1024 1
+#define PACKED_K 4
+#elif defined(DATA_A_TQ1_0_X2)
+#define DATA_A_TQ1_0 1
+#define PACKED_K 2
+#elif defined(DATA_A_TQ1_0_X3)
+#define DATA_A_TQ1_0 1
+#define PACKED_K 3
+#elif defined(DATA_A_TQ1_0_X4)
+#define DATA_A_TQ1_0 1
+#define PACKED_K 4
+#endif
+#ifndef PACKED_K
+#define PACKED_K 1
+#endif
+
 #define QUANT_K_TQ1_0 256
 
 // TQ1_0: base-3 packed trits, 5 per byte in `qs` (48B) and 4 in `qh` (4B).
@@ -311,6 +337,14 @@ struct block_tq1_0
 {
     uint8_t qs[(QUANT_K_TQ1_0 - 4 * QUANT_K_TQ1_0 / 64) / 5];
     uint8_t qh[QUANT_K_TQ1_0 / 64];
+    float16_t d;
+};
+
+// 16-bit view of block_tq1_0 (54 bytes, 2-byte aligned) for the int8 matmul
+struct block_tq1_0_packed16
+{
+    uint16_t qs[24];
+    uint16_t qh[2];
     float16_t d;
 };
 
@@ -337,6 +371,84 @@ uint tq1_0_trit(uint qbyte, uint t) {
 #define QUANT_R 1
 #define A_TYPE block_tq1_0
 #define DATA_A_QUANT_K
+#endif
+
+#define QUANT_K_TQ1_0R_1024 1024
+
+// TQ1_0R_1024: ternary weights in a Hadamard-1024 rotated basis, 4 quarters of 256 trits packed like
+// block_tq1_0 (qs: 4 x 48 bytes, qh: 4 x 4 bytes) and one fp16 scale per 128 weights (224 bytes)
+struct block_tq1_0r_1024
+{
+    uint8_t qs[4 * 48];
+    uint8_t qh[4 * 4];
+    float16_t d[8];
+};
+
+// 32-bit view of block_tq1_0r_1024 (224 bytes) for the int8 matmul; d holds the 8 fp16 scales as 4 pairs
+struct block_tq1_0r_1024_packed32
+{
+    uint32_t qs[48];
+    uint32_t qh[4];
+    uint32_t d[4];
+};
+
+// TQ1_0R_AW: block_tq1_0r_1024 followed by 8 AWSRC records of 7 bytes (280 bytes), see ggml-common.h
+struct block_tq1_0r_aw
+{
+    uint8_t qs[4 * 48];
+    uint8_t qh[4 * 4];
+    float16_t d[8];
+    uint8_t aw[8 * 7];
+};
+
+#if defined(DATA_A_TQ1_0R_AW)
+#define QUANT_K 1024
+#define QUANT_R 1
+#define A_TYPE block_tq1_0r_aw
+#define DATA_A_QUANT_K
+#endif
+
+#if defined(DATA_A_TQ1_0R_1024)
+#define QUANT_K QUANT_K_TQ1_0R_1024
+#define QUANT_R 1
+#define A_TYPE block_tq1_0r_1024
+#define DATA_A_QUANT_K
+#endif
+
+#define QUANT_K_PTQ1_0 128
+
+// PTQ1_0: TQ1_0 trit packing with one scale per 128 weights. `qs` holds 5 trits per byte in two
+// chunks (16 bytes then 8 bytes), `qh` 4 trits per byte (2 bytes).
+struct block_ptq1_0
+{
+    uint8_t qs[(QUANT_K_PTQ1_0 - 4 * QUANT_K_PTQ1_0 / 64) / 5];
+    uint8_t qh[QUANT_K_PTQ1_0 / 64];
+    float16_t d;
+};
+
+struct block_ptq1_0_packed32
+{
+    uint32_t qs[(QUANT_K_PTQ1_0 - 4 * QUANT_K_PTQ1_0 / 64) / 5 / 4];
+    uint32_t qh_d; // qh in the low 16 bits, d in the high 16 bits
+};
+
+// Element e in [0,127] -> its packed byte (0..23 qs, 24..25 qh) and digit.
+uint ptq1_0_byte_of(uint e) {
+    return e < 80u  ? (e % 16u)
+         : e < 120u ? 16u + ((e - 80u) % 8u)
+         : 24u + ((e - 120u) % 2u);
+}
+uint ptq1_0_digit_of(uint e) {
+    return e < 80u  ? (e / 16u)
+         : e < 120u ? ((e - 80u) / 8u)
+         : ((e - 120u) / 2u);
+}
+
+#if defined(DATA_A_PTQ1_0)
+#define QUANT_K QUANT_K_PTQ1_0
+#define QUANT_R 1
+#define A_TYPE block_ptq1_0
+#define A_TYPE_PACKED32 block_ptq1_0_packed32
 #endif
 
 #define QUANT_K_TQ2_0 256

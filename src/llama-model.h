@@ -261,6 +261,17 @@ struct llama_layer_switch_lora {
     struct ggml_tensor * b_down = nullptr;
 };
 
+// optional extra planes and low-rank residual of ONE dense projection
+//   y = W x + W2 x + W3 x + W4 x + B (A x),  A = lr_a (+ lr_a2),  B = lr_b (+ lr_b2)
+// all null in normal GGUFs: the graph is then exactly the one without them
+struct llama_proj_extra {
+    struct ggml_tensor * plane[3] = { nullptr, nullptr, nullptr }; // planes 2, 3, 4
+    struct ggml_tensor * lr_a  = nullptr; // [n_in,  RP]
+    struct ggml_tensor * lr_b  = nullptr; // [RP,    n_out]
+    struct ggml_tensor * lr_a2 = nullptr;
+    struct ggml_tensor * lr_b2 = nullptr;
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -356,6 +367,32 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
     struct ggml_tensor * ffn_up_exps_b     = nullptr;
     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
+
+    // ff MoE residual plane on a subset of the experts: W_e = W_e + W2[map[e]] when map[e] >= 0
+    struct ggml_tensor * ffn_gate_exps2     = nullptr;
+    struct ggml_tensor * ffn_down_exps2     = nullptr;
+    struct ggml_tensor * ffn_up_exps2       = nullptr;
+    struct ggml_tensor * ffn_gate_exps2_map = nullptr;
+    struct ggml_tensor * ffn_down_exps2_map = nullptr;
+
+    // all optional: extra planes / low-rank residuals of the dense projections,
+    // third expert plane (+ maps), shared-basis low-rank expert branches (own basis for gate/up, or one shared basis)
+    llama_proj_extra x_wq, x_wk, x_wv, x_wo, x_wqkv, x_wqkv_gate, x_ssm_out;
+    llama_proj_extra x_gate_shexp, x_up_shexp, x_down_shexp;
+    struct ggml_tensor * ffn_gate_exps3 = nullptr;
+    struct ggml_tensor * ffn_up_exps3   = nullptr;
+    struct ggml_tensor * ffn_down_exps3 = nullptr;
+    struct ggml_tensor * ffn_gate_exps3_map = nullptr;
+    struct ggml_tensor * ffn_up_exps3_map   = nullptr;
+    struct ggml_tensor * ffn_down_exps3_map = nullptr;
+    struct ggml_tensor * ffn_gate_lrd = nullptr; // low-rank gate branch: shared basis D [n_embd, r]
+    struct ggml_tensor * ffn_gate_lrc = nullptr; //         coefficients C [r, n_ff_exp, n_expert]
+    struct ggml_tensor * ffn_up_lrd   = nullptr;
+    struct ggml_tensor * ffn_up_lrc   = nullptr;
+    struct ggml_tensor * ffn_lr_v         = nullptr; // one basis V [n_embd, k] shared by gate and up
+    struct ggml_tensor * ffn_gate_exps_lr = nullptr; //        U [k, n_ff_exp, n_expert]
+    struct ggml_tensor * ffn_up_exps_lr   = nullptr;
+    struct ggml_tensor * ffn_up_exps2_map   = nullptr;
 
     // ff MoE per-expert scales (NVFP4 per-tensor scale2)
     struct ggml_tensor * ffn_gate_exps_s   = nullptr;
@@ -770,6 +807,13 @@ struct llama_model {
 
     // NVFP4 per-tensor scale2, input_scale for LM head
     struct ggml_tensor * output_s    = nullptr;
+
+    // optional extra planes of the embedding (2, 3) and of the head (2, 3, 4)
+    struct ggml_tensor * tok_embd2 = nullptr;
+    struct ggml_tensor * tok_embd3 = nullptr;
+    struct ggml_tensor * output2   = nullptr;
+    struct ggml_tensor * output3   = nullptr;
+    struct ggml_tensor * output4   = nullptr;
     struct ggml_tensor * output_in_s = nullptr;
 
     // NextN/MTP model-level projections
@@ -799,6 +843,8 @@ struct llama_model {
     struct ggml_tensor * altup_proj           = nullptr;
     struct ggml_tensor * altup_unembd_proj    = nullptr;
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
+    // qwen4exp: the same table split per hash head when it is placed with --override-tensor (one device buffer per head)
+    std::vector<struct ggml_tensor *> per_layer_tok_embd_heads;
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;
@@ -863,6 +909,9 @@ struct llama_model {
     std::vector<int32_t> target_layer_ids;
 
     std::vector<llama_layer> layers;
+
+    // optional recovery-expert blocks per layer (empty when the GGUF has none)
+    std::vector<llm_rexp_layer> rexp_layers;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
@@ -982,6 +1031,11 @@ struct llama_model_base : public llama_model {
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
+                int64_t n_ff_, int64_t n_expert_, int flags);
+
+    // helper: optional residual planes of the routed experts (ffn_*_exps2) with their expert -> slot maps
+    // (ffn_*_exps2_map); the number of slots is read from the file
+    void create_tensor_exps2(llama_layer & layer, int bid, int64_t n_embd_,
                 int64_t n_ff_, int64_t n_expert_, int flags);
 
     // helper: try to load merged qkv first, fall back to separate q, k, v

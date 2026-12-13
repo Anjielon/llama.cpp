@@ -419,6 +419,65 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_TQ1_0R_1024] = {
+        .from_float               = quantize_row_tq1_0r_1024,
+        .vec_dot                  = ggml_vec_dot_tq1_0r_1024_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+        .from_float_act           = quantize_row_q8_K_rot1024,
+    },
+    [GGML_TYPE_TQ1_0R_1024_X2] = {
+        .from_float               = quantize_row_tq1_0r_1024_x2,
+        .vec_dot                  = ggml_vec_dot_tq1_0r_1024_x2_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+        .from_float_act           = quantize_row_q8_K_rot1024,
+    },
+    [GGML_TYPE_TQ1_0R_1024_X3] = {
+        .from_float               = quantize_row_tq1_0r_1024_x3,
+        .vec_dot                  = ggml_vec_dot_tq1_0r_1024_x3_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+        .from_float_act           = quantize_row_q8_K_rot1024,
+    },
+    [GGML_TYPE_TQ1_0R_1024_X4] = {
+        .from_float               = quantize_row_tq1_0r_1024_x4,
+        .vec_dot                  = ggml_vec_dot_tq1_0r_1024_x4_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+        .from_float_act           = quantize_row_q8_K_rot1024,
+    },
+    [GGML_TYPE_TQ1_0R_AW] = {
+        .from_float               = quantize_row_tq1_0r_aw,
+        .vec_dot                  = ggml_vec_dot_tq1_0r_aw_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+        .from_float_act           = quantize_row_q8_K_rot1024,
+    },
+    [GGML_TYPE_TQ1_0_X2] = {
+        .from_float               = quantize_row_tq1_0_x2,
+        .vec_dot                  = ggml_vec_dot_tq1_0_x2_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_TQ1_0_X3] = {
+        .from_float               = quantize_row_tq1_0_x3,
+        .vec_dot                  = ggml_vec_dot_tq1_0_x3_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_TQ1_0_X4] = {
+        .from_float               = quantize_row_tq1_0_x4,
+        .vec_dot                  = ggml_vec_dot_tq1_0_x4_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_PTQ1_0] = {
+        .from_float               = quantize_row_ptq1_0,
+        .vec_dot                  = ggml_vec_dot_ptq1_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_I32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
     },
@@ -1261,6 +1320,18 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 }
 
+// activation conversion to vec_dot_type for src0 type t, and the unit (in elements) in which threads split
+// an activation row: a whole block of t when its vec_dot expects transformed activations
+static inline ggml_from_float_t ggml_cpu_act_from_float(enum ggml_type t) {
+    const struct ggml_type_traits_cpu * tr = &type_traits_cpu[t];
+    return tr->from_float_act ? tr->from_float_act : type_traits_cpu[tr->vec_dot_type].from_float;
+}
+
+static inline int64_t ggml_cpu_act_blck_size(enum ggml_type t) {
+    const struct ggml_type_traits_cpu * tr = &type_traits_cpu[t];
+    return tr->from_float_act ? ggml_blck_size(t) : ggml_blck_size(tr->vec_dot_type);
+}
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1285,7 +1356,7 @@ void ggml_compute_forward_mul_mat(
     const int nth = params->nth;
 
     enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type;
-    ggml_from_float_t        const from_float           = type_traits_cpu[vec_dot_type].from_float;
+    ggml_from_float_t        const from_float           = ggml_cpu_act_from_float(src0->type);
     int64_t                  const vec_dot_num_rows     = type_traits_cpu[src0->type].nrows;
 
     GGML_ASSERT(ne0 == ne01);
@@ -1360,7 +1431,8 @@ UseGgmlGemm1:;
             }
         }
     #else
-        const int64_t bs = ggml_blck_size(vec_dot_type);
+        const int64_t bs    = widen ? ggml_blck_size(vec_dot_type) : ggml_cpu_act_blck_size(src0->type);
+        const size_t  nbw_b = widen ? nbw0 : ggml_row_size(vec_dot_type, bs);
 
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
@@ -1368,7 +1440,7 @@ UseGgmlGemm1:;
                     int64_t ne10_block_start = (ith * ne10/bs) / nth;
                     int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
                     const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw_b;
 
                     const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
 
@@ -1578,7 +1650,7 @@ static void ggml_compute_forward_mul_mat_id(
     const bool src1_cont = ggml_is_contiguous(src1);
 
     enum ggml_type    const vec_dot_type    = type_traits_cpu[type].vec_dot_type;
-    ggml_from_float_t const from_float      = type_traits_cpu[vec_dot_type].from_float;
+    ggml_from_float_t const from_float      = ggml_cpu_act_from_float(type);
 
     // we don't support permuted src0 or src1
     GGML_ASSERT(nb00 == ggml_type_size(type));
@@ -1609,6 +1681,14 @@ static void ggml_compute_forward_mul_mat_id(
     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
 
+    // few-token path: the used experts in order, and one shared counter of (expert, row chunk) work items
+    int32_t * active_experts = // [n_as]
+        incr_ptr_aligned(&wdata_cur, n_as*sizeof(int32_t), sizeof(int64_t));
+    char * few_tok = incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE, CACHE_LINE_SIZE);
+    atomic_int * few_tok_next     = (atomic_int *) few_tok;
+    int32_t    * few_tok_n_active = (int32_t *) (few_tok + sizeof(atomic_int));
+    const bool   few_tokens       = ids->ne[1] <= 4;
+
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
@@ -1618,7 +1698,6 @@ static void ggml_compute_forward_mul_mat_id(
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
-        const size_t nbw0 = ggml_type_size(vec_dot_type);
         const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
         const size_t nbw2 = nbw1*ne11;
         const size_t nbw3 = nbw2*ne12;
@@ -1640,11 +1719,12 @@ static void ggml_compute_forward_mul_mat_id(
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
+                    const int64_t bs    = ggml_cpu_act_blck_size(type);
+                    const size_t  nbw_b = ggml_row_size(vec_dot_type, bs);
                     int64_t ne10_block_start = (ith * ne10/bs) / nth;
                     int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
                     from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
+                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw_b),
                                (ne10_block_end - ne10_block_start) * bs);
                 }
             }
@@ -1672,6 +1752,17 @@ static void ggml_compute_forward_mul_mat_id(
                 matrix_row_counts[i02] += 1;
             }
         }
+
+        if (few_tokens) {
+            int32_t n_active = 0;
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                if (matrix_row_counts[cur_a] > 0) {
+                    active_experts[n_active++] = cur_a;
+                }
+            }
+            *few_tok_n_active = n_active;
+            atomic_store_explicit(few_tok_next, nth, memory_order_relaxed);
+        }
     }
 
     // reset current_chunk
@@ -1681,6 +1772,32 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     ggml_barrier(params->threadpool);
+
+    if (few_tokens) {
+        // token generation: each used expert has at most a few columns, so a static split of its rows over the
+        // threads leaves the faster cores of a hybrid CPU waiting for the slower ones at every expert. Instead all
+        // the threads take (expert, row chunk) items of all the used experts from one counter, in expert order.
+        const void  * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t  row_size = ggml_row_size(vec_dot_type, ne10);
+        const int64_t nr0      = ne01;
+        int64_t rows = 32768 / MAX(ne00, 1); // about 32k weights per item
+        rows = MIN(MAX(16, (rows + 15) & ~(int64_t) 15), MAX(nr0, 16));
+        const int64_t nchunk0 = (nr0 + rows - 1) / rows;
+        const int64_t n_items = (int64_t) *few_tok_n_active * nchunk0;
+
+        int64_t item = ith;
+        while (item < n_items) {
+            const int     cur_a = active_experts[item / nchunk0];
+            const int64_t c     = item % nchunk0;
+            ggml_compute_forward_mul_mat_id_one_chunk(
+                dst, src0, src1, ids, cur_a,
+                c*rows, MIN((c + 1)*rows, nr0), 0, matrix_row_counts[cur_a],
+                (const char *) src0->data + cur_a*nb02, matrix_rows, row_size, src1_cont, wdata
+            );
+            item = atomic_fetch_add_explicit(few_tok_next, 1, memory_order_relaxed);
+        }
+        return;
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
@@ -2123,6 +2240,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_KRON_ROT:
+            {
+                ggml_compute_forward_kron_rot(params, tensor);
+            } break;
+        case GGML_OP_ROW_SHIFT:
+            {
+                ggml_compute_forward_row_shift(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2307,6 +2432,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_KRON_ROT:
+        case GGML_OP_ROW_SHIFT:
             {
                 n_tasks = n_threads;
             } break;
@@ -2927,6 +3054,8 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
                         // atomic_current_chunk
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                        // few-token path: active experts, shared counter
+                        cur += n_as*sizeof(int32_t) + sizeof(int64_t) + 2*CACHE_LINE_SIZE;
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);

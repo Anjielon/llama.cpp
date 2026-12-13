@@ -2480,6 +2480,462 @@ void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+// ====================== TQ1_0R_1024: ternary weights in a Hadamard-1024 rotated basis
+//
+// A block of 1024 weights w is rotated with R = (1/sqrt(1024)) H S before ternarization, where H is the
+// Sylvester-Hadamard matrix (symmetric, H*H = 1024 I) and S a fixed +-1 sign vector (randomized Hadamard
+// transform, as in QuaRot/SpinQuant). The rotated weights get one scale per 128 values:
+//
+//   quantize:   q ~= H(S*w)                        (S first, then H)
+//   dequantize: w ~= S*(H(d*q))                    (H first, then S)
+//   activation: x' = H(S*x)  =>  dot(w, x) == dot(d*q, x')
+//
+// The butterfly convention is the classic Sylvester one: for a pair (i, j = i + len),
+// v[i] = v[i] + v[j], v[j] = v[i] - v[j]; the 1/32 normalization is a power of two, hence exact.
+//
+// S is the output of numpy.random.default_rng(20260920).choice([-1.0, 1.0], size=1024).
+static const int8_t ggml_tq1_0r_1024_sign[QK_TQ1_0R_1024] = {
+     1, -1,  1, -1,  1, -1,  1, -1, -1,  1,  1,  1, -1,  1, -1, -1,
+    -1,  1,  1, -1,  1, -1, -1, -1,  1, -1, -1, -1,  1,  1, -1,  1,
+    -1, -1,  1,  1,  1,  1, -1,  1,  1, -1, -1,  1,  1, -1, -1, -1,
+    -1, -1,  1,  1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1,  1, -1, -1, -1,  1,  1,  1, -1,  1,  1, -1, -1,  1, -1,
+     1,  1, -1,  1,  1,  1, -1,  1,  1,  1, -1,  1,  1,  1,  1, -1,
+     1,  1,  1,  1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1,  1,
+    -1, -1, -1, -1, -1,  1, -1, -1,  1,  1,  1, -1, -1,  1,  1,  1,
+    -1,  1, -1, -1, -1,  1, -1, -1, -1, -1, -1,  1,  1,  1,  1, -1,
+    -1, -1, -1,  1, -1,  1, -1, -1,  1,  1, -1, -1, -1, -1, -1, -1,
+    -1,  1, -1,  1, -1,  1, -1, -1,  1, -1,  1, -1, -1,  1, -1,  1,
+     1, -1, -1,  1,  1,  1,  1,  1,  1,  1, -1,  1,  1, -1,  1,  1,
+     1, -1, -1, -1, -1,  1,  1,  1, -1, -1, -1,  1, -1, -1, -1, -1,
+    -1, -1,  1, -1,  1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1, -1,
+     1, -1,  1,  1,  1, -1,  1,  1, -1,  1, -1,  1,  1,  1,  1, -1,
+    -1, -1,  1, -1, -1,  1, -1,  1, -1, -1, -1, -1, -1,  1,  1, -1,
+    -1,  1, -1,  1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  1, -1, -1,
+     1,  1,  1, -1, -1,  1,  1, -1, -1,  1,  1, -1,  1,  1, -1, -1,
+    -1,  1, -1, -1,  1, -1,  1,  1, -1,  1,  1, -1, -1,  1, -1, -1,
+    -1, -1,  1,  1,  1, -1, -1, -1,  1, -1, -1, -1,  1, -1, -1,  1,
+    -1, -1, -1,  1,  1,  1,  1,  1, -1,  1, -1,  1, -1, -1, -1, -1,
+     1,  1, -1, -1, -1,  1, -1,  1,  1,  1, -1, -1, -1,  1,  1, -1,
+     1, -1, -1,  1, -1, -1, -1, -1,  1, -1, -1, -1,  1,  1, -1, -1,
+    -1,  1,  1,  1, -1, -1,  1, -1, -1,  1, -1,  1, -1,  1,  1,  1,
+     1,  1, -1,  1, -1,  1,  1, -1,  1, -1, -1,  1,  1, -1,  1, -1,
+    -1,  1,  1, -1,  1, -1,  1, -1, -1, -1, -1,  1, -1,  1,  1, -1,
+     1, -1, -1,  1,  1,  1,  1,  1,  1,  1, -1, -1,  1, -1,  1, -1,
+     1, -1, -1,  1, -1, -1,  1, -1,  1, -1, -1, -1,  1,  1,  1, -1,
+    -1,  1,  1,  1, -1,  1, -1,  1, -1,  1,  1,  1,  1, -1, -1, -1,
+    -1, -1, -1, -1,  1,  1,  1,  1, -1,  1, -1,  1,  1, -1, -1,  1,
+    -1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1, -1,
+     1,  1,  1, -1,  1,  1, -1,  1,  1, -1,  1, -1,  1,  1, -1, -1,
+    -1,  1, -1, -1, -1,  1, -1,  1, -1,  1,  1,  1,  1,  1,  1, -1,
+    -1,  1,  1, -1,  1,  1,  1,  1, -1, -1,  1,  1,  1, -1,  1,  1,
+     1, -1, -1,  1, -1, -1,  1, -1, -1,  1, -1, -1, -1,  1,  1,  1,
+     1, -1,  1,  1, -1, -1, -1,  1, -1,  1,  1,  1,  1,  1,  1,  1,
+    -1,  1,  1,  1,  1, -1,  1,  1,  1, -1,  1, -1,  1,  1, -1,  1,
+    -1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1,  1, -1,  1,  1, -1,
+    -1,  1,  1, -1, -1, -1, -1, -1, -1,  1,  1,  1, -1,  1, -1, -1,
+     1,  1, -1, -1,  1,  1, -1, -1,  1,  1,  1,  1,  1,  1,  1,  1,
+     1, -1,  1,  1, -1,  1,  1, -1, -1, -1,  1, -1,  1,  1, -1,  1,
+    -1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1,  1,  1,  1,  1, -1,
+     1,  1,  1, -1,  1, -1,  1,  1,  1, -1,  1, -1,  1,  1,  1,  1,
+    -1,  1, -1, -1,  1, -1,  1, -1, -1, -1, -1,  1,  1, -1,  1, -1,
+     1, -1, -1,  1,  1,  1, -1, -1, -1,  1, -1,  1, -1,  1,  1,  1,
+    -1, -1,  1, -1, -1, -1, -1,  1, -1, -1,  1,  1, -1, -1, -1,  1,
+    -1, -1, -1, -1,  1,  1, -1,  1,  1,  1,  1, -1,  1, -1, -1,  1,
+     1, -1, -1,  1, -1,  1,  1, -1, -1,  1,  1,  1, -1,  1,  1, -1,
+    -1, -1,  1,  1, -1,  1, -1, -1, -1,  1, -1, -1,  1,  1, -1,  1,
+     1, -1, -1, -1, -1, -1,  1,  1,  1,  1, -1, -1, -1, -1,  1, -1,
+    -1, -1,  1,  1, -1, -1, -1,  1, -1,  1, -1, -1,  1,  1,  1,  1,
+    -1,  1,  1, -1,  1,  1, -1, -1,  1,  1, -1,  1,  1,  1, -1, -1,
+     1, -1, -1, -1, -1,  1,  1, -1,  1, -1,  1, -1,  1,  1,  1,  1,
+    -1, -1,  1, -1,  1,  1,  1,  1,  1,  1,  1, -1, -1,  1,  1, -1,
+     1, -1,  1, -1,  1, -1, -1,  1, -1, -1, -1,  1,  1,  1, -1, -1,
+    -1,  1,  1,  1, -1, -1, -1,  1, -1,  1,  1,  1,  1, -1,  1,  1,
+     1,  1,  1, -1, -1, -1,  1, -1, -1,  1,  1,  1,  1,  1,  1,  1,
+    -1,  1,  1,  1,  1,  1, -1,  1,  1,  1, -1, -1,  1,  1, -1,  1,
+    -1, -1,  1,  1, -1,  1, -1, -1,  1,  1, -1,  1, -1,  1, -1,  1,
+    -1,  1, -1,  1,  1, -1, -1,  1,  1,  1,  1, -1, -1,  1,  1,  1,
+    -1, -1, -1, -1,  1,  1,  1, -1,  1,  1, -1, -1,  1,  1, -1,  1,
+     1, -1,  1, -1,  1, -1,  1,  1,  1, -1, -1, -1, -1, -1, -1,  1,
+    -1,  1,  1,  1,  1, -1,  1,  1, -1, -1,  1,  1,  1, -1, -1, -1,
+     1,  1,  1, -1,  1, -1,  1,  1, -1,  1, -1, -1, -1, -1, -1,  1,
+};
+
+static void ggml_tq1_0r_1024_fwht(float * GGML_RESTRICT v) {
+    for (int j = 0; j < QK_TQ1_0R_1024; ++j) {
+        v[j] *= 0.03125f; // 1/sqrt(1024)
+    }
+    for (int len = 1; len < QK_TQ1_0R_1024; len <<= 1) {
+        for (int i = 0; i < QK_TQ1_0R_1024; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const float u = v[i + j];
+                const float w = v[i + len + j];
+                v[i + j]       = u + w;
+                v[i + len + j] = u - w;
+            }
+        }
+    }
+}
+
+static inline void ggml_tq1_0r_1024_apply_sign(float * GGML_RESTRICT v) {
+    for (int j = 0; j < QK_TQ1_0R_1024; ++j) {
+        v[j] *= (float) ggml_tq1_0r_1024_sign[j];
+    }
+}
+
+const int8_t * ggml_tq1_0r_1024_signs(void) {
+    return ggml_tq1_0r_1024_sign;
+}
+
+void ggml_tq1_0r_1024_rotate_act(float * GGML_RESTRICT v) {
+    ggml_tq1_0r_1024_apply_sign(v);
+    ggml_tq1_0r_1024_fwht(v);
+}
+
+// value already divided by its scale -> trit in {0, 1, 2}; values beyond the scale saturate to +-1
+static inline int ggml_tq1_0r_1024_trit(float xn) {
+    long r = lroundf(xn);
+    if (r < -1) r = -1;
+    if (r >  1) r =  1;
+    return (int) r + 1;
+}
+
+// pack 256 normalized values with the block_tq1_0 layout (same loops as quantize_row_tq1_0_ref)
+static void ggml_tq1_0r_1024_pack_quarter(const float * GGML_RESTRICT x, uint8_t * GGML_RESTRICT qs, uint8_t * GGML_RESTRICT qh) {
+    // 5 elements per byte, along 32 bytes
+    for (size_t m = 0; m < 32; ++m) {
+        uint8_t q = 0;
+        for (size_t n = 0; n < 5; ++n) {
+            q = q * 3 + ggml_tq1_0r_1024_trit(x[m + n*32]);
+        }
+        qs[m] = ((uint16_t)q * 256 + (243 - 1)) / 243;
+    }
+    x += 5*32;
+    // along 16 bytes
+    for (size_t m = 0; m < 16; ++m) {
+        uint8_t q = 0;
+        for (size_t n = 0; n < 5; ++n) {
+            q = q * 3 + ggml_tq1_0r_1024_trit(x[m + n*16]);
+        }
+        qs[32 + m] = ((uint16_t)q * 256 + (243 - 1)) / 243;
+    }
+    x += 5*16;
+    // 4 elements per byte
+    for (size_t j = 0; j < 4; ++j) {
+        uint8_t q = 0;
+        for (size_t m = 0; m < 4; ++m) {
+            q = q * 3 + ggml_tq1_0r_1024_trit(x[j + m*4]);
+        }
+        q *= 3;
+        qh[j] = ((uint16_t)q * 256 + (243 - 1)) / 243;
+    }
+}
+
+// decode 256 trits of a quarter to {-1, 0, +1} (same loops as dequantize_row_tq1_0, without the scale)
+static void ggml_tq1_0r_1024_decode_quarter(const uint8_t * GGML_RESTRICT qs, const uint8_t * GGML_RESTRICT qh, float * GGML_RESTRICT y) {
+    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    for (size_t n = 0; n < 5; ++n) {
+        for (size_t m = 0; m < 32; ++m) {
+            uint8_t q = qs[m] * pow3[n];
+            int16_t xi = ((uint16_t) q * 3) >> 8;
+            *y++ = (float) (xi - 1);
+        }
+    }
+    for (size_t n = 0; n < 5; ++n) {
+        for (size_t m = 0; m < 16; ++m) {
+            uint8_t q = qs[32 + m] * pow3[n];
+            int16_t xi = ((uint16_t) q * 3) >> 8;
+            *y++ = (float) (xi - 1);
+        }
+    }
+    for (size_t n = 0; n < 4; ++n) {
+        for (size_t j = 0; j < 4; ++j) {
+            uint8_t q = qh[j] * pow3[n];
+            int16_t xi = ((uint16_t) q * 3) >> 8;
+            *y++ = (float) (xi - 1);
+        }
+    }
+}
+
+void quantize_row_tq1_0r_1024_ref(const float * GGML_RESTRICT x, block_tq1_0r_1024 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_0R_1024 == 0);
+    const int64_t nb = k / QK_TQ1_0R_1024;
+
+    float tmp[QK_TQ1_0R_1024];
+    for (int64_t i = 0; i < nb; i++) {
+        memcpy(tmp, x + i * QK_TQ1_0R_1024, sizeof(tmp));
+        ggml_tq1_0r_1024_rotate_act(tmp);
+        // One least-squares scale per group of 128: for each threshold t on a small grid (relative to the
+        // mean |w|), the weights with |w| > t become +-1 and d = mean of their |w|; keep the d that maximizes
+        // sum^2/count, i.e. minimizes ||w - d*t||^2. An absmax scale, right for weights that are already
+        // ternary, loses most of the energy of a dense tensor. The sums are done in double on float inputs,
+        // so they are exact and independent of the summation order.
+        for (int g = 0; g < 8; ++g) {
+            const float * w = tmp + g*128;
+            double sum_all = 0.0;
+            for (int j = 0; j < 128; ++j) {
+                sum_all += (double) fabsf(w[j]);
+            }
+            const double mean = sum_all / 128.0;
+            static const double grid[6] = { 0.55, 0.66, 0.76, 0.86, 1.00, 1.20 };
+            double best_score = -1.0;
+            double best_d = 0.0;
+            for (int t = 0; t < 6; ++t) {
+                const double thr = grid[t] * mean;
+                double sum = 0.0;
+                int    cnt = 0;
+                for (int j = 0; j < 128; ++j) {
+                    const double a = (double) fabsf(w[j]);
+                    if (a > thr) { sum += a; cnt++; }
+                }
+                const double score = cnt > 0 ? sum * sum / (double) cnt : 0.0;
+                if (score > best_score) {
+                    best_score = score;
+                    best_d = cnt > 0 ? sum / (double) cnt : 0.0;
+                }
+            }
+            const float d  = (float) best_d;
+            const float id = d ? 1.0f/d : 0.0f;
+            y[i].d[g] = GGML_FP32_TO_FP16(d);
+            for (int j = 0; j < 128; ++j) {
+                tmp[g*128 + j] *= id;
+            }
+        }
+        for (int q = 0; q < 4; ++q) {
+            ggml_tq1_0r_1024_pack_quarter(tmp + q*256, y[i].qs[q], y[i].qh[q]);
+        }
+    }
+}
+
+size_t quantize_tq1_0r_1024(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_0R_1024, n_per_row);
+    quantize_row_tq1_0r_1024_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * row_size;
+}
+
+void dequantize_row_tq1_0r_1024(const block_tq1_0r_1024 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_0R_1024 == 0);
+    const int64_t nb = k / QK_TQ1_0R_1024;
+    for (int64_t i = 0; i < nb; ++i) {
+        float * yb = y + i * QK_TQ1_0R_1024;
+        for (int q = 0; q < 4; ++q) {
+            ggml_tq1_0r_1024_decode_quarter(x[i].qs[q], x[i].qh[q], yb + q*256);
+        }
+        for (int g = 0; g < 8; ++g) {
+            const float d = GGML_FP16_TO_FP32(x[i].d[g]);
+            for (int j = 0; j < 128; ++j) {
+                yb[g*128 + j] *= d;
+            }
+        }
+        ggml_tq1_0r_1024_fwht(yb);
+        ggml_tq1_0r_1024_apply_sign(yb);
+    }
+}
+
+// ====================== packed multi-plane ternary types
+//
+// A packed block holds K planes of the base block for the same weights (plane p of block b at b*K + p);
+// the weight is the sum of the planes, dequantized in plane order. Quantization from float is a greedy
+// residual chain (plane p quantizes what planes 0..p-1 left); it is a reference path for tests and
+// llama-quantize, models usually ship planes produced by their own quantizer.
+#define GGML_PACKED_PLANES(NAME, BASE, QK, K, TYPE)                                                    \
+void dequantize_row_##NAME(const block_##NAME * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { \
+    assert(k % QK == 0);                                                                              \
+    const int64_t nb = k / QK;                                                                        \
+    float tmp[QK];                                                                                    \
+    for (int64_t i = 0; i < nb; ++i) {                                                                \
+        float * yb = y + i * QK;                                                                      \
+        dequantize_row_##BASE(&x[i].p[0], yb, QK);                                                    \
+        for (int pl = 1; pl < K; ++pl) {                                                              \
+            dequantize_row_##BASE(&x[i].p[pl], tmp, QK);                                              \
+            for (int j = 0; j < QK; ++j) {                                                            \
+                yb[j] += tmp[j];                                                                      \
+            }                                                                                         \
+        }                                                                                             \
+    }                                                                                                 \
+}                                                                                                     \
+void quantize_row_##NAME##_ref(const float * GGML_RESTRICT x, block_##NAME * GGML_RESTRICT y, int64_t k) { \
+    assert(k % QK == 0);                                                                              \
+    const int64_t nb = k / QK;                                                                        \
+    float res[QK];                                                                                    \
+    float tmp[QK];                                                                                    \
+    for (int64_t i = 0; i < nb; ++i) {                                                                \
+        memcpy(res, x + i * QK, sizeof(res));                                                         \
+        for (int pl = 0; pl < K; ++pl) {                                                              \
+            quantize_row_##BASE##_ref(res, &y[i].p[pl], QK);                                          \
+            dequantize_row_##BASE(&y[i].p[pl], tmp, QK);                                              \
+            for (int j = 0; j < QK; ++j) {                                                            \
+                res[j] -= tmp[j];                                                                     \
+            }                                                                                         \
+        }                                                                                             \
+    }                                                                                                 \
+}                                                                                                     \
+size_t quantize_##NAME(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow,       \
+                       int64_t n_per_row, const float * quant_weights) {                              \
+    (void) quant_weights;                                                                             \
+    quantize_row_##NAME##_ref(src, dst, nrow * n_per_row);                                            \
+    return nrow * ggml_row_size(TYPE, n_per_row);                                                     \
+}
+
+GGML_PACKED_PLANES(tq1_0r_1024_x2, tq1_0r_1024, QK_TQ1_0R_1024, 2, GGML_TYPE_TQ1_0R_1024_X2)
+GGML_PACKED_PLANES(tq1_0r_1024_x3, tq1_0r_1024, QK_TQ1_0R_1024, 3, GGML_TYPE_TQ1_0R_1024_X3)
+GGML_PACKED_PLANES(tq1_0r_1024_x4, tq1_0r_1024, QK_TQ1_0R_1024, 4, GGML_TYPE_TQ1_0R_1024_X4)
+GGML_PACKED_PLANES(tq1_0_x2,       tq1_0,       QK_K,           2, GGML_TYPE_TQ1_0_X2)
+GGML_PACKED_PLANES(tq1_0_x3,       tq1_0,       QK_K,           3, GGML_TYPE_TQ1_0_X3)
+GGML_PACKED_PLANES(tq1_0_x4,       tq1_0,       QK_K,           4, GGML_TYPE_TQ1_0_X4)
+#undef GGML_PACKED_PLANES
+
+// ====================== TQ1_0R_AW: TQ1_0R_1024 + AWSRC residual records (arXiv 2608.23144)
+//
+// The seed of a record regenerates the basis: a = odd multiplier and b = offset of the permutation
+// pi(c) = (a*c + b) mod 128, two distinct Hadamard columns c0, c1 and 128 signs, all from one 32-bit mixer
+// (lowbias32). Basis vector p at element c: s(c) * H128[pi(c), c_p] / sqrt(128), H128[i, j] = (-1)^popcount(i & j).
+// The same mixer and constants are used by the Vulkan shaders and by the reference encoder of the quantization tools.
+
+static inline uint32_t ggml_aw_mix(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352dU;
+    x ^= x >> 15; x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+// (-1)^popcount(v) for a 7-bit v
+static inline int ggml_aw_hsign(uint32_t v) {
+    v ^= v >> 4; v ^= v >> 2; v ^= v >> 1;
+    return (v & 1U) ? -1 : 1;
+}
+
+static void ggml_aw_basis(uint32_t seed, int8_t * GGML_RESTRICT h0, int8_t * GGML_RESTRICT h1) {
+    const uint32_t a  = (ggml_aw_mix(seed ^ 0x9E3779B9U) & 127U) | 1U;
+    const uint32_t b  =  ggml_aw_mix(seed ^ 0x85EBCA6BU) & 127U;
+    const uint32_t c0 =  ggml_aw_mix(seed ^ 0xC2B2AE35U) & 127U;
+    uint32_t       c1 =  ggml_aw_mix(seed ^ 0x27D4EB2FU) & 127U;
+    if (c1 == c0) {
+        c1 ^= 1U;
+    }
+    uint32_t sw[4];
+    for (uint32_t w = 0; w < 4; ++w) {
+        sw[w] = ggml_aw_mix(seed + 0x165667B1U * (w + 1U));
+    }
+    for (uint32_t c = 0; c < 128; ++c) {
+        const uint32_t r = (a * c + b) & 127U;
+        const int s = ((sw[c >> 5] >> (c & 31U)) & 1U) ? -1 : 1;
+        h0[c] = (int8_t) (s * ggml_aw_hsign(r & c0));
+        h1[c] = (int8_t) (s * ggml_aw_hsign(r & c1));
+    }
+}
+
+float ggml_tq1_0r_aw_tile(const uint8_t * GGML_RESTRICT rec, int8_t * GGML_RESTRICT v) {
+    if (!(rec[6] & 1U)) {
+        memset(v, 0, 128);
+        return 0.0f;
+    }
+    const uint32_t seed = (uint32_t) rec[0] | ((uint32_t) rec[1] << 8) | ((uint32_t) rec[2] << 16) | ((uint32_t) rec[3] << 24);
+    const int q0 = ((int) (rec[4] & 15U) ^ 8) - 8;
+    const int q1 = ((int) (rec[4] >> 4)  ^ 8) - 8;
+    const int e  = (int8_t) rec[5];
+    int8_t h0[128], h1[128];
+    ggml_aw_basis(seed, h0, h1);
+    for (int c = 0; c < 128; ++c) {
+        v[c] = (int8_t) (q0 * h0[c] + q1 * h1[c]);
+    }
+    return ldexpf(1.0f, e) * 0.08838834764831845f; // 2^e / sqrt(128)
+}
+
+void dequantize_row_tq1_0r_aw(const block_tq1_0r_aw * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_0R_AW == 0);
+    const int64_t nb = k / QK_TQ1_0R_AW;
+    int8_t v[128];
+    for (int64_t i = 0; i < nb; ++i) {
+        float * yb = y + i * QK_TQ1_0R_AW;
+        for (int q = 0; q < 4; ++q) {
+            ggml_tq1_0r_1024_decode_quarter(x[i].p.qs[q], x[i].p.qh[q], yb + q*256);
+        }
+        for (int g = 0; g < 8; ++g) {
+            const float d = GGML_FP16_TO_FP32(x[i].p.d[g]);
+            const float f = ggml_tq1_0r_aw_tile(x[i].aw[g], v);
+            for (int j = 0; j < 128; ++j) {
+                yb[g*128 + j] = yb[g*128 + j] * d + f * (float) v[j];
+            }
+        }
+        ggml_tq1_0r_1024_fwht(yb);
+        ggml_tq1_0r_1024_apply_sign(yb);
+    }
+}
+
+// Reference encoder (llama-quantize, tests): primary plane as TQ1_0R_1024, then AWSRC-U on the residual of each
+// rotated tile with uniform activation weights (a_k = 1; an activation-aware encoder uses a_k = E[x_k^2] in the rotated
+// basis): S = 2 candidate seeds per tile, LS coefficients (the basis is orthonormal), power-of-two scale with
+// 4-bit RTN, the seed with the lower error wins; no record when it does not reduce the error.
+void quantize_row_tq1_0r_aw_ref(const float * GGML_RESTRICT x, block_tq1_0r_aw * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_0R_AW == 0);
+    const int64_t nb = k / QK_TQ1_0R_AW;
+    float rot[QK_TQ1_0R_AW];
+    float pri[QK_TQ1_0R_AW];
+    int8_t h0[128], h1[128];
+    for (int64_t i = 0; i < nb; ++i) {
+        quantize_row_tq1_0r_1024_ref(x + i * QK_TQ1_0R_AW, &y[i].p, QK_TQ1_0R_AW);
+        memcpy(rot, x + i * QK_TQ1_0R_AW, sizeof(rot));
+        ggml_tq1_0r_1024_rotate_act(rot);
+        for (int q = 0; q < 4; ++q) {
+            ggml_tq1_0r_1024_decode_quarter(y[i].p.qs[q], y[i].p.qh[q], pri + q*256);
+        }
+        for (int g = 0; g < 8; ++g) {
+            uint8_t * rec = y[i].aw[g];
+            memset(rec, 0, TQ1_0R_AW_REC);
+            const float d = GGML_FP16_TO_FP32(y[i].p.d[g]);
+            float r[128];
+            double err0 = 0.0;
+            for (int j = 0; j < 128; ++j) {
+                r[j] = rot[g*128 + j] - d * pri[g*128 + j];
+                err0 += (double) r[j] * r[j];
+            }
+            double best = err0;
+            for (uint32_t s = 0; s < 2; ++s) {
+                const uint32_t seed = ggml_aw_mix((uint32_t) ((uint64_t) (i * 8 + g) * 2U + s + 1U));
+                ggml_aw_basis(seed, h0, h1);
+                double al0 = 0.0, al1 = 0.0;
+                for (int j = 0; j < 128; ++j) {
+                    al0 += (double) r[j] * h0[j];
+                    al1 += (double) r[j] * h1[j];
+                }
+                al0 *= 0.08838834764831845; al1 *= 0.08838834764831845;
+                const double amax = fmax(fabs(al0), fabs(al1));
+                if (amax <= 0.0) {
+                    continue;
+                }
+                int e = (int) ceil(log2(amax / 7.0));
+                if (e < -127) e = -127;
+                if (e >  127) e =  127;
+                const double sc = ldexp(1.0, e);
+                int q0 = (int) lround(al0 / sc), q1 = (int) lround(al1 / sc);
+                q0 = q0 < -8 ? -8 : (q0 > 7 ? 7 : q0);
+                q1 = q1 < -8 ? -8 : (q1 > 7 ? 7 : q1);
+                const double f = sc * 0.08838834764831845;
+                double err = 0.0;
+                for (int j = 0; j < 128; ++j) {
+                    const double t = r[j] - f * (q0 * h0[j] + q1 * h1[j]);
+                    err += t * t;
+                }
+                if (err < best) {
+                    best = err;
+                    rec[0] = seed & 255U; rec[1] = (seed >> 8) & 255U; rec[2] = (seed >> 16) & 255U; rec[3] = seed >> 24;
+                    rec[4] = (uint8_t) ((q0 & 15) | ((q1 & 15) << 4));
+                    rec[5] = (uint8_t) (int8_t) e;
+                    rec[6] = 1U;
+                }
+            }
+        }
+    }
+}
+
+size_t quantize_tq1_0r_aw(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    quantize_row_tq1_0r_aw_ref(src, dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_TQ1_0R_AW, n_per_row);
+}
+
 void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -2497,6 +2953,105 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
             }
         }
     }
+}
+
+// ====================== Ternary, group 128 (de)-quantization
+// qs is 24 bytes, which the TQ1_0 32-then-16 byte staging cannot cover, so the
+// stages are 32/16/8. With a 48-byte qs this is the same as TQ1_0.
+static const size_t ptq1_0_stages[3] = {32, 16, 8};
+
+void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PTQ1_0 == 0);
+    const int64_t nb = k / QK_PTQ1_0;
+
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_PTQ1_0; j++) {
+            amax = MAX(amax, fabsf(x[j]));
+        }
+
+        const float d  = amax;
+        const float id = d ? 1.0f/d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        size_t j = 0;
+        for (size_t s = 0; s < 3; ++s) {
+            const size_t c = ptq1_0_stages[s];
+            for (; j + c <= sizeof(y->qs); j += c) {
+                for (size_t m = 0; m < c; ++m) {
+                    uint8_t q = 0;
+                    for (size_t n = 0; n < 5; ++n) {
+                        int xi = lroundf(x[m + n*c] * id) + 1; // -1, 0, 1 -> 0, 1, 2
+                        q *= 3;
+                        q += xi;
+                    }
+                    // ceiling division (243 == pow(3, 5))
+                    q = ((uint16_t)q * 256 + (243 - 1)) / 243;
+                    y[i].qs[j + m] = q;
+                }
+                x += 5*c;
+            }
+        }
+        // 4 elements per byte
+        for (size_t h = 0; h < sizeof(y->qh); ++h) {
+            uint8_t q = 0;
+            for (size_t m = 0; m < 4; ++m) {
+                int xi = lroundf(x[h + m*sizeof(y->qh)] * id) + 1;
+                q *= 3;
+                q += xi;
+            }
+            // shift the first value to the most significant trit
+            q *= 3;
+            q = ((uint16_t)q * 256 + (243 - 1)) / 243;
+            y[i].qh[h] = q;
+        }
+        x += 4*sizeof(y->qh);
+    }
+}
+
+void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PTQ1_0 == 0);
+    const int64_t nb = k / QK_PTQ1_0;
+
+    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        size_t j = 0;
+        for (size_t s = 0; s < 3; ++s) {
+            const size_t c = ptq1_0_stages[s];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t n = 0; n < 5; ++n) {
+                    for (size_t m = 0; m < c; ++m) {
+                        uint8_t q = x[i].qs[j + m] * pow3[n];
+                        int16_t xi = ((uint16_t) q * 3) >> 8;
+                        *y++ = (float) (xi - 1) * d;
+                    }
+                }
+            }
+        }
+        for (size_t n = 0; n < 4; ++n) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                uint8_t q = x[i].qh[h] * pow3[n];
+                int16_t xi = ((uint16_t) q * 3) >> 8;
+                *y++ = (float) (xi - 1) * d;
+            }
+        }
+    }
+}
+
+size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_PTQ1_0, n_per_row);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_ptq1_0_ref(src, (block_ptq1_0 *)qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
 }
 
 // ====================== "True" 2-bit (de)-quantization
@@ -5601,6 +6156,44 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        case GGML_TYPE_TQ1_0R_AW:
+            {
+                const block_tq1_0r_aw * q = (const block_tq1_0r_aw *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (int g = 0; g < 8; ++g) {
+                        if (!validate_fp16(q[i].p.d[g], i)) {
+                            return false;
+                        }
+                    }
+                }
+            } break;
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+            {
+                // nb * K base blocks back to back, 8 fp16 scales each
+                const block_tq1_0r_1024 * q = (const block_tq1_0r_1024 *) data;
+                const size_t nsub = nb * (ggml_type_size(type) / sizeof(block_tq1_0r_1024));
+                for (size_t i = 0; i < nsub; ++i) {
+                    for (int g = 0; g < 8; ++g) {
+                        if (!validate_fp16(q[i].d[g], i)) {
+                            return false;
+                        }
+                    }
+                }
+            } break;
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
+            {
+                const size_t nsub = nb * (ggml_type_size(type) / sizeof(block_tq1_0));
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq1_0, data, nsub);
+            } break;
+        case GGML_TYPE_PTQ1_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

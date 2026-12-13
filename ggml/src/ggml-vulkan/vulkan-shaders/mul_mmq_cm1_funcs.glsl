@@ -4,6 +4,25 @@
 //   block_a_load()           — load from global memory into a block_a_prefetch
 //   block_a_to_shmem()       — unpack and write to shared memory
 
+#if defined(DATA_A_TQ1_0) || defined(DATA_A_TQ1_0R_1024) || defined(DATA_A_PTQ1_0)
+// Four base-3 digits t (multiplier m = 3^t) of the four bytes of w, as packed int8 trits digit - 1.
+// Same integers as the reference ((b * 3^t) & 255) * 3 >> 8: bytes 0,2 and 1,3 are processed as two 16-bit
+// fields (255 * 81 < 65536 and 255 * 3 < 65536, so no carry crosses a field).
+uint32_t tq_trits4(const uint w, const uint m) {
+    uint lo = ((w & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    uint hi = (((w >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    lo = ((lo * 3u) >> 8) & 0x00030003u;
+    hi = ((hi * 3u) >> 8) & 0x00030003u;
+    const uint dg = lo | (hi << 8);
+    return ((dg | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+
+uint tq_pow3(const uint t) {
+    return t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
+}
+
+#endif
+
 #if defined(DATA_A_Q4_0)
 
 struct block_a_prefetch {
@@ -504,6 +523,262 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_PTQ1_0)
+
+// PTQ1_0: TQ1_0 trit packing over 128 weights, one fp16 scale. Weights 0..79 are digit e / 16 of qs[0..15],
+// 80..119 digit (e - 80) / 8 of qs[16..23], 120..127 digit (e - 120) / 2 of qh[0..1] (qh0, qh1 alternate).
+// The 8 weights of a thread (a K sub-block of 32 is 4 threads) share one region and digit, so they are two
+// 32-bit loads and a SWAR decode to int8 trits {-1, 0, 1}.
+
+#if defined(TQ_GROUP_LOAD)
+// Group load: one prefetch covers the whole block (4 K sub-blocks of 32) and every word is read once per thread:
+// thread loadr keeps qs words 2 (loadr & 1) and 2 (loadr & 1) + 1 (sub-blocks 0, 1 and, for loadr < 2, 2),
+// qs words 4, 5 (sub-block 2 for loadr >= 2, sub-block 3 for loadr < 3) and the qh/scale word (loadr = 3,
+// sub-block 3). STORE_BLOCK_TO_LDS decodes the BK_STEP sub-blocks of each iteration.
+struct block_a_prefetch {
+    uint32_t w[5];   // wa0, wa1, wb0, wb1, qh_d
+    float d;
+};
+
+block_a_prefetch block_a_load_group(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint bi = ib / 4u;
+    const uint wi = (loadr & 1u) * 2u;
+    blk.w[0] = data_a_packed32[bi].qs[wi     ];
+    blk.w[1] = data_a_packed32[bi].qs[wi + 1u];
+    blk.w[2] = data_a_packed32[bi].qs[4];
+    blk.w[3] = data_a_packed32[bi].qs[5];
+    blk.w[4] = data_a_packed32[bi].qh_d;
+    blk.d = (loadr == 0u) ? unpackHalf2x16(blk.w[4]).y : 0.0;
+    return blk;
+}
+
+// decodes and stores the BK_STEP sub-blocks of the iteration at K offset blk_k
+void block_a_group_to_shmem(block_a_prefetch blk, uint buf_ib, uint loadr, uint end_k_, uint blk_k) {
+    [[unroll]] for (uint ks = 0u; ks < BK_STEP; ++ks) {
+        const uint sb = ((blk_k & 127u) >> 5) + ks;   // sub-block 0..3 of the block
+        const bool in_bounds = blk_k + ks * BK < end_k_;
+        const uint e0 = sb * 32u + loadr * 8u;
+        uint q0, q1;
+        if (e0 < 120u) {
+            const bool first = e0 < 80u;
+            const uint m = tq_pow3(first ? (e0 >> 4) : ((e0 - 80u) >> 3));
+            q0 = tq_trits4(first ? blk.w[0] : blk.w[2], m);
+            q1 = tq_trits4(first ? blk.w[1] : blk.w[3], m);
+        } else {
+            const uint qh = blk.w[4] & 0xFFFFu;
+            const uint w = qh | (qh << 16);
+            q0 = (tq_trits4(w, 1u) & 0x0000FFFFu) | (tq_trits4(w,  3u) & 0xFFFF0000u);
+            q1 = (tq_trits4(w, 9u) & 0x0000FFFFu) | (tq_trits4(w, 27u) & 0xFFFF0000u);
+        }
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = q0;
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = q1;
+        if (loadr == 0) {
+            buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+        }
+    }
+}
+#else
+struct block_a_prefetch {
+    uint32_t qs[2];
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint bi = ib / 4u;
+    const uint e0 = (ib % 4u) * 32u + loadr * 8u;
+    const uint qh_d = data_a_packed32[bi].qh_d;
+    if (e0 < 120u) {
+        const bool first = e0 < 80u;
+        const uint wi = first ? ((e0 & 15u) >> 2) : 4u;
+        const uint m  = tq_pow3(first ? (e0 >> 4) : ((e0 - 80u) >> 3));
+        blk.qs[0] = tq_trits4(data_a_packed32[bi].qs[wi     ], m);
+        blk.qs[1] = tq_trits4(data_a_packed32[bi].qs[wi + 1u], m);
+    } else {
+        // bytes qh0 qh1 qh0 qh1 at digits t t t+1 t+1: t = 0 for weights 120..123, 2 for 124..127
+        const uint qh = qh_d & 0xFFFFu;
+        const uint w = qh | (qh << 16);
+        blk.qs[0] = (tq_trits4(w, 1u) & 0x0000FFFFu) | (tq_trits4(w,  3u) & 0xFFFF0000u);
+        blk.qs[1] = (tq_trits4(w, 9u) & 0x0000FFFFu) | (tq_trits4(w, 27u) & 0xFFFF0000u);
+    }
+    blk.d = (loadr == 0u) ? unpackHalf2x16(qh_d).y : 0.0;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = blk.qs[0];
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = blk.qs[1];
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+#endif // TQ_GROUP_LOAD
+
+#elif defined(DATA_A_TQ1_0) || defined(DATA_A_TQ1_0R_1024)
+
+// Ternary types: base-3 packed trits (5 per byte in qs, 4 per byte in qh), decoded to int8 {-1, 0, 1}.
+// TQ1_0: one fp16 scale per 256 weights. TQ1_0R_1024: four 256-weight quarters packed like TQ1_0, one fp16
+// scale per 128 weights, weights in the rotated domain (B is rotated and quantized by rot_q8_1_tq1_0r_1024.comp).
+// Packed planes (PACKED_K > 1): plane k of packed block b is base block b * PACKED_K + k, each plane has its own
+// scales, so each plane gets its own int8 tile and scale row in shared memory (a plane is one more K sub-block).
+
+#if defined(TQ_GROUP_LOAD)
+// Group load: one prefetch covers a whole 256-weight group (8 K sub-blocks of 32) and every packed byte is read
+// once: the 4 threads of a row each keep 8 qs bytes of the first region (digits 0..4 -> sub-blocks 0..4), 8 of
+// the second (two digits each -> sub-blocks 5..7) and, for threads 2 and 3, the qh word (sub-block 7). The
+// per-block path reads each byte once per digit, i.e. up to 5 times. The raw words stay in registers and
+// STORE_BLOCK_TO_LDS decodes the BK_STEP sub-blocks of each iteration (digit chosen by value, no dynamic index).
+struct block_a_prefetch {
+    uint32_t w[5 * PACKED_K];   // wa0, wa1, wb0, wb1, wq
+    vec2 d[PACKED_K];           // scale of sub-blocks 0..3 and 4..7
+};
+
+// A accessors of the group loader: with MUL_MAT_ID_RES the second K pass (g_pass = 1) reads the residual plane W2
+#if defined(DATA_A_TQ1_0)
+#ifdef MUL_MAT_ID_RES
+#define TQ_ACC16(field) if (g_pass != 0u) { return data_a2_tq16[bi].field; } return data_a_tq16[bi].field;
+#else
+#define TQ_ACC16(field) return data_a_tq16[bi].field;
+#endif
+uint16_t tq16_qs(uint bi, uint i) { TQ_ACC16(qs[i]) }
+uint16_t tq16_qh(uint bi, uint i) { TQ_ACC16(qh[i]) }
+float16_t tq16_d(uint bi) { TQ_ACC16(d) }
+#else
+#ifdef MUL_MAT_ID_RES
+#define TQ_ACC32(field) if (g_pass != 0u) { return data_a2_tq32[bi].field; } return data_a_tq32[bi].field;
+#else
+#define TQ_ACC32(field) return data_a_tq32[bi].field;
+#endif
+uint tq32_qs(uint bi, uint i) { TQ_ACC32(qs[i]) }
+uint tq32_qh(uint bi, uint i) { TQ_ACC32(qh[i]) }
+uint tq32_d(uint bi, uint i) { TQ_ACC32(d[i]) }
+#endif
+
+block_a_prefetch block_a_load_group(uint ib, uint loadr) {
+    block_a_prefetch blk;
+#if defined(DATA_A_TQ1_0)
+    const uint ib_k = ib / 8u;
+#else
+    const uint ib_k = ib / 32u;
+    const uint q = (ib % 32u) >> 3;
+#endif
+    const uint r2 = loadr & 1u;
+    [[unroll]] for (uint pk = 0u; pk < PACKED_K; ++pk) {
+        const uint bi = ib_k * PACKED_K + pk;
+#if defined(DATA_A_TQ1_0)
+        blk.w[5u * pk     ] = pack32(u16vec2(tq16_qs(bi, 4u * loadr     ), tq16_qs(bi, 4u * loadr + 1u)));
+        blk.w[5u * pk + 1u] = pack32(u16vec2(tq16_qs(bi, 4u * loadr + 2u), tq16_qs(bi, 4u * loadr + 3u)));
+        blk.w[5u * pk + 2u] = pack32(u16vec2(tq16_qs(bi, 16u + 4u * r2     ), tq16_qs(bi, 16u + 4u * r2 + 1u)));
+        blk.w[5u * pk + 3u] = pack32(u16vec2(tq16_qs(bi, 16u + 4u * r2 + 2u), tq16_qs(bi, 16u + 4u * r2 + 3u)));
+        blk.w[5u * pk + 4u] = pack32(u16vec2(tq16_qh(bi, 0), tq16_qh(bi, 1)));
+        blk.d[pk] = vec2((loadr == 0u) ? float(tq16_d(bi)) : 0.0);
+#else
+        blk.w[5u * pk     ] = tq32_qs(bi, q * 12u + 2u * loadr);
+        blk.w[5u * pk + 1u] = tq32_qs(bi, q * 12u + 2u * loadr + 1u);
+        blk.w[5u * pk + 2u] = tq32_qs(bi, q * 12u + 8u + 2u * r2);
+        blk.w[5u * pk + 3u] = tq32_qs(bi, q * 12u + 8u + 2u * r2 + 1u);
+        blk.w[5u * pk + 4u] = tq32_qh(bi, q);
+        blk.d[pk] = (loadr == 0u) ? unpackHalf2x16(tq32_d(bi, q)) : vec2(0.0);
+#endif
+    }
+    return blk;
+}
+
+// decodes and stores the BK_STEP sub-blocks of the iteration at K offset blk_k
+void block_a_group_to_shmem(block_a_prefetch blk, uint buf_ib, uint loadr, uint end_k_, uint blk_k) {
+    const bool upper = loadr >= 2u;
+    [[unroll]] for (uint ks = 0u; ks < BK_STEP; ++ks) {
+        const uint sb = ((blk_k & 255u) >> 5) + ks;   // sub-block 0..7 of the group
+        const bool in_bounds = blk_k + ks * BK < end_k_;
+        // sub-blocks 0..4: digit sb of the first region; 5, 6: digits 2 (sb - 5) + upper of the second region;
+        // 7: digit 4 of the second region (threads 0, 1) or digits 2 (loadr - 2), + 1 of qh (threads 2, 3)
+        const bool first = sb < 5u;
+        const bool qh    = sb == 7u && upper;
+        const uint t     = first ? sb : (sb == 7u ? 4u : 2u * (sb - 5u) + (upper ? 1u : 0u));
+        const uint m0    = qh ? (loadr == 3u ? 9u : 1u) : tq_pow3(t);
+        const uint m1    = qh ? m0 * 3u : m0;
+        [[unroll]] for (uint pk = 0u; pk < PACKED_K; ++pk) {
+            const uint w0 = qh ? blk.w[5u * pk + 4u] : (first ? blk.w[5u * pk] : blk.w[5u * pk + 2u]);
+            const uint w1 = qh ? blk.w[5u * pk + 4u] : (first ? blk.w[5u * pk + 1u] : blk.w[5u * pk + 3u]);
+            buf_a_qs[pk * BM * QPITCH + buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = tq_trits4(w0, m0);
+            buf_a_qs[pk * BM * QPITCH + buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = tq_trits4(w1, m1);
+            if (loadr == 0) {
+                buf_a_d[pk * BM * BK_STEP + ks * BM + buf_ib] = in_bounds ? (sb < 4u ? blk.d[pk].x : blk.d[pk].y) : 0.0f;
+            }
+        }
+    }
+}
+#else
+struct block_a_prefetch {
+    uint32_t qs[2 * PACKED_K];
+    float d[PACKED_K];
+};
+
+// 8 consecutive weights of a 256-weight group starting at e0 (multiple of 8): byte offset b0 (qs bytes 0..47,
+// or qh bytes 48..51) and the digit multipliers of the first and second four weights
+void tq_locate8(const uint e0, out uint b0, out uint m0, out uint m1) {
+    if (e0 < 160u) {
+        b0 = e0 & 31u;                 m0 = tq_pow3(e0 >> 5);          m1 = m0;
+    } else if (e0 < 240u) {
+        b0 = 32u + ((e0 - 160u) & 15u); m0 = tq_pow3((e0 - 160u) >> 4); m1 = m0;
+    } else {
+        b0 = 48u;                      m0 = tq_pow3((e0 - 240u) >> 2); m1 = m0 * 3u;
+    }
+}
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+#if defined(DATA_A_TQ1_0)
+    const uint ib_k = ib / 8u;
+    const uint e0 = (ib % 8u) * 32u + loadr * 8u;
+#else
+    const uint ib_k = ib / 32u;
+    const uint sub32 = ib % 32u;
+    const uint q = sub32 >> 3;
+    const uint e0 = (sub32 & 7u) * 32u + loadr * 8u;
+#endif
+    uint b0, m0, m1;
+    tq_locate8(e0, b0, m0, m1);
+    [[unroll]] for (uint pk = 0u; pk < PACKED_K; ++pk) {
+        const uint bi = ib_k * PACKED_K + pk;
+        uint w0, w1;
+#if defined(DATA_A_TQ1_0)
+        if (b0 < 48u) {
+            w0 = pack32(u16vec2(data_a_tq16[bi].qs[b0 / 2u     ], data_a_tq16[bi].qs[b0 / 2u + 1u]));
+            w1 = pack32(u16vec2(data_a_tq16[bi].qs[b0 / 2u + 2u], data_a_tq16[bi].qs[b0 / 2u + 3u]));
+        } else {
+            w0 = pack32(u16vec2(data_a_tq16[bi].qh[0], data_a_tq16[bi].qh[1]));
+            w1 = w0;
+        }
+        blk.d[pk] = (loadr == 0u) ? float(data_a_tq16[bi].d) : 0.0;
+#else
+        if (b0 < 48u) {
+            w0 = data_a_tq32[bi].qs[q * 12u + b0 / 4u];
+            w1 = data_a_tq32[bi].qs[q * 12u + b0 / 4u + 1u];
+        } else {
+            w0 = data_a_tq32[bi].qh[q];
+            w1 = w0;
+        }
+        blk.d[pk] = (loadr == 0u) ? unpackHalf2x16(data_a_tq32[bi].d[sub32 >> 3])[(sub32 >> 2) & 1u] : 0.0;
+#endif
+        blk.qs[2u * pk     ] = tq_trits4(w0, m0);
+        blk.qs[2u * pk + 1u] = tq_trits4(w1, m1);
+    }
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    [[unroll]] for (uint pk = 0u; pk < PACKED_K; ++pk) {
+        buf_a_qs[pk * BM * QPITCH + buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = blk.qs[2u * pk];
+        buf_a_qs[pk * BM * QPITCH + buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = blk.qs[2u * pk + 1u];
+        if (loadr == 0) {
+            buf_a_d[pk * BM * BK_STEP + ks * BM + buf_ib] = in_bounds ? blk.d[pk] : 0.0f;
+        }
+    }
+}
+#endif // TQ_GROUP_LOAD
+
 #endif
 
 // ===== B-side: load and store =====
@@ -553,7 +828,35 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
 #endif
 
-#define PREFETCH_BLOCK(blk)                                                                     \
+// MUL_MAT_ID: the B columns past the rows routed to this expert tile (_ne1) are neither loaded nor used
+#ifdef MUL_MAT_ID
+#define B_COL_USED(buf_ib) ((buf_ib) < _ne1)
+#else
+#define B_COL_USED(buf_ib) true
+#endif
+
+#if defined(TQ_GROUP_LOAD)
+#define A_PRE_STEPS 1
+// one group load every TQ_GROUP_K / (BK * BK_STEP) iterations (K ranges start at multiples of 256)
+#define PREFETCH_A(blk)                                                                         \
+    if (((blk) & (TQ_GROUP_K - 1u)) == 0u) {                                                    \
+        [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                      \
+            const uint buf_ib = loadc_a + li * loadstride_a;                                    \
+            if (buf_ib < BM) {                                                                  \
+                pre_a[li] = block_a_load_group(pos_a_ib + buf_ib * p.stride_a / BK, loadr_a);   \
+            }                                                                                   \
+        }                                                                                       \
+    }
+#define STORE_A(blk)                                                                            \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            block_a_group_to_shmem(pre_a[li], buf_ib, loadr_a, end_k, (blk));                   \
+        }                                                                                       \
+    }
+#else
+#define A_PRE_STEPS BK_STEP
+#define PREFETCH_A(blk)                                                                         \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
@@ -564,10 +867,24 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
                 pre_a[li * BK_STEP + ks] = block_a_load(ib_k, loadr_a);                         \
             }                                                                                   \
         }                                                                                       \
-    }                                                                                           \
+    }
+#define STORE_A(blk)                                                                            \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
+                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                block_a_to_shmem(pre_a[li * BK_STEP + ks], buf_ib, ks, loadr_a, in_bounds);     \
+            }                                                                                   \
+        }                                                                                       \
+    }
+#endif
+
+#define PREFETCH_BLOCK(blk)                                                                     \
+    PREFETCH_A(blk)                                                                             \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
-        if (buf_ib < BN) {                                                                      \
+        if (buf_ib < BN && B_COL_USED(buf_ib)) {                                                \
             B_IB_CALC                                                                           \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
@@ -577,20 +894,12 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 
 #define STORE_BLOCK_TO_LDS(blk)                                                                 \
-    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
-        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
-        if (buf_ib < BM) {                                                                      \
-            [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
-                block_a_to_shmem(pre_a[li * BK_STEP + ks], buf_ib, ks, loadr_a, in_bounds);     \
-            }                                                                                   \
-        }                                                                                       \
-    }                                                                                           \
+    STORE_A(blk)                                                                                \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = (blk) + ks * BK < end_k && B_COL_USED(buf_ib);           \
                 block_b_to_shmem(pre_b[li * BK_STEP + ks], buf_ib, ks, loadr_b, in_bounds);     \
             }                                                                                   \
         }                                                                                       \

@@ -121,6 +121,8 @@ class Keys:
         TENSOR_DATA_LAYOUT                = "{arch}.tensor_data_layout"
         EXPERT_COUNT                      = "{arch}.expert_count"
         EXPERT_USED_COUNT                 = "{arch}.expert_used_count"
+        EXPERT_RECOVERY_COUNT             = "{arch}.expert_recovery_count"
+        EXPERT_RECOVERY_USED_COUNT        = "{arch}.expert_recovery_used_count"
         EXPERT_SHARED_COUNT               = "{arch}.expert_shared_count"
         EXPERT_GROUP_COUNT                = "{arch}.expert_group_count"
         EXPERT_GROUP_USED_COUNT           = "{arch}.expert_group_used_count"
@@ -796,6 +798,21 @@ class MODEL_TENSOR(IntEnum):
     ATTN_RESID_BETA      = auto()
     FFN_GATE_INP         = auto()
     FFN_GATE_INP_SHEXP   = auto()
+    FFN_GATE_INP_REXP    = auto() # optional recovery-expert block of a MoE layer
+    FFN_GATE_INP_REXP2   = auto() # optional recovery-expert block of a MoE layer
+    FFN_GATE_INP_REXP3   = auto() # optional recovery-expert block of a MoE layer
+    FFN_GATE_REXP        = auto() # optional recovery-expert block of a MoE layer
+    FFN_UP_REXP          = auto() # optional recovery-expert block of a MoE layer
+    FFN_DOWN_REXP        = auto() # optional recovery-expert block of a MoE layer
+    FFN_GATE_REXP2       = auto() # optional recovery-expert block of a MoE layer
+    FFN_UP_REXP2         = auto() # optional recovery-expert block of a MoE layer
+    FFN_DOWN_REXP2       = auto() # optional recovery-expert block of a MoE layer
+    FFN_GATE_RSHEXP      = auto() # optional recovery-expert block of a MoE layer
+    FFN_UP_RSHEXP        = auto() # optional recovery-expert block of a MoE layer
+    FFN_DOWN_RSHEXP      = auto() # optional recovery-expert block of a MoE layer
+    FFN_GATE_RSHEXP2     = auto() # optional recovery-expert block of a MoE layer
+    FFN_UP_RSHEXP2       = auto() # optional recovery-expert block of a MoE layer
+    FFN_DOWN_RSHEXP2     = auto() # optional recovery-expert block of a MoE layer
     FFN_NORM             = auto()
     FFN_PRE_NORM         = auto() # alias of FFN_NORM
     FFN_PRE_NORM_2       = auto() # gemma4
@@ -1655,6 +1672,21 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_POST_NORM:            "blk.{bid}.post_attention_norm",
     MODEL_TENSOR.FFN_GATE_INP:              "blk.{bid}.ffn_gate_inp",
     MODEL_TENSOR.FFN_GATE_INP_SHEXP:        "blk.{bid}.ffn_gate_inp_shexp",
+    MODEL_TENSOR.FFN_GATE_INP_REXP:           "blk.{bid}.ffn_gate_inp_rexp",
+    MODEL_TENSOR.FFN_GATE_INP_REXP2:          "blk.{bid}.ffn_gate_inp_rexp2",
+    MODEL_TENSOR.FFN_GATE_INP_REXP3:          "blk.{bid}.ffn_gate_inp_rexp3",
+    MODEL_TENSOR.FFN_GATE_REXP:               "blk.{bid}.ffn_gate_rexp",
+    MODEL_TENSOR.FFN_UP_REXP:                 "blk.{bid}.ffn_up_rexp",
+    MODEL_TENSOR.FFN_DOWN_REXP:               "blk.{bid}.ffn_down_rexp",
+    MODEL_TENSOR.FFN_GATE_REXP2:              "blk.{bid}.ffn_gate_rexp2",
+    MODEL_TENSOR.FFN_UP_REXP2:                "blk.{bid}.ffn_up_rexp2",
+    MODEL_TENSOR.FFN_DOWN_REXP2:              "blk.{bid}.ffn_down_rexp2",
+    MODEL_TENSOR.FFN_GATE_RSHEXP:             "blk.{bid}.ffn_gate_rshexp",
+    MODEL_TENSOR.FFN_UP_RSHEXP:               "blk.{bid}.ffn_up_rshexp",
+    MODEL_TENSOR.FFN_DOWN_RSHEXP:             "blk.{bid}.ffn_down_rshexp",
+    MODEL_TENSOR.FFN_GATE_RSHEXP2:            "blk.{bid}.ffn_gate_rshexp2",
+    MODEL_TENSOR.FFN_UP_RSHEXP2:              "blk.{bid}.ffn_up_rshexp2",
+    MODEL_TENSOR.FFN_DOWN_RSHEXP2:            "blk.{bid}.ffn_down_rshexp2",
     MODEL_TENSOR.FFN_NORM:                  "blk.{bid}.ffn_norm",
     MODEL_TENSOR.FFN_PRE_NORM:              "blk.{bid}.ffn_norm",
     MODEL_TENSOR.FFN_POST_NORM:             "blk.{bid}.post_ffw_norm",
@@ -6381,6 +6413,30 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
     ],
 }
 
+# optional recovery-expert block (own router + routed experts + shared expert, 1-3 additive planes): valid next to
+# the routed experts of every MoE architecture; the engine reads it when present, a GGUF without it is unchanged
+RECOVERY_EXPERT_TENSORS: list[MODEL_TENSOR] = [
+    MODEL_TENSOR.FFN_GATE_INP_REXP,
+    MODEL_TENSOR.FFN_GATE_INP_REXP2,
+    MODEL_TENSOR.FFN_GATE_INP_REXP3,
+    MODEL_TENSOR.FFN_GATE_REXP,
+    MODEL_TENSOR.FFN_UP_REXP,
+    MODEL_TENSOR.FFN_DOWN_REXP,
+    MODEL_TENSOR.FFN_GATE_REXP2,
+    MODEL_TENSOR.FFN_UP_REXP2,
+    MODEL_TENSOR.FFN_DOWN_REXP2,
+    MODEL_TENSOR.FFN_GATE_RSHEXP,
+    MODEL_TENSOR.FFN_UP_RSHEXP,
+    MODEL_TENSOR.FFN_DOWN_RSHEXP,
+    MODEL_TENSOR.FFN_GATE_RSHEXP2,
+    MODEL_TENSOR.FFN_UP_RSHEXP2,
+    MODEL_TENSOR.FFN_DOWN_RSHEXP2,
+]
+
+for _ts in MODEL_TENSORS.values():
+    if MODEL_TENSOR.FFN_DOWN_EXP in _ts:
+        _ts.extend(t for t in RECOVERY_EXPERT_TENSORS if t not in _ts)
+
 # tensors that will not be serialized
 MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
     MODEL_ARCH.LLAMA: [
@@ -6527,6 +6583,15 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    TQ1_0R_1024    = 45
+    TQ1_0R_1024_X2 = 46
+    TQ1_0R_1024_X3 = 47
+    TQ1_0R_1024_X4 = 48
+    TQ1_0_X2       = 49
+    TQ1_0_X3       = 50
+    TQ1_0_X4       = 51
+    TQ1_0R_AW      = 52
+    PTQ1_0  = 143
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -6584,6 +6649,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
+    MOSTLY_PTQ1_0        = 143  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -6756,6 +6822,15 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.TQ1_0R_1024:    (1024, 4 * (48 + 4) + 8 * 2),
+    GGMLQuantizationType.TQ1_0R_1024_X2: (1024, 2 * (4 * (48 + 4) + 8 * 2)),
+    GGMLQuantizationType.TQ1_0R_1024_X3: (1024, 3 * (4 * (48 + 4) + 8 * 2)),
+    GGMLQuantizationType.TQ1_0R_1024_X4: (1024, 4 * (4 * (48 + 4) + 8 * 2)),
+    GGMLQuantizationType.TQ1_0_X2:       (256, 2 * (2 + 4 * 13)),
+    GGMLQuantizationType.TQ1_0_X3:       (256, 3 * (2 + 4 * 13)),
+    GGMLQuantizationType.TQ1_0_X4:       (256, 4 * (2 + 4 * 13)),
+    GGMLQuantizationType.TQ1_0R_AW:      (1024, 4 * (48 + 4) + 8 * 2 + 8 * 7),  # TQ1_0R_1024 + 8 AWSRC records
+    GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
 }
 
 

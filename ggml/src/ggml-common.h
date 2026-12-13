@@ -99,6 +99,9 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_PTQ1_0 (QK_PTQ1_0 / 32)
+#define QR_PTQ1_0 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -280,12 +283,60 @@ typedef struct {
 } block_tq1_0;
 static_assert(sizeof(block_tq1_0) == sizeof(ggml_half) + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5, "wrong tq1_0 block size/padding");
 
+// 1.75 bpw
+// Ternary weights in a rotated basis: a block of 1024 weights w is stored as q ~= H(S*w), where H is the
+// normalized Sylvester-Hadamard transform of size 1024 and S a fixed +-1 sign vector, with one fp16 scale
+// per 128 rotated weights. The 1024 trits are 4 quarters of 256, each packed exactly like block_tq1_0
+// (qs: 5 trits per byte, qh: 4 trits per byte), so a quarter decodes with the TQ1_0 decoder.
+#define QK_TQ1_0R_1024 1024
+typedef struct {
+    uint8_t qs[4][(QK_K - 4 * QK_K / 64) / 5]; // 4 quarters x 48 bytes
+    uint8_t qh[4][QK_K/64];                    // 4 quarters x 4 bytes
+    ggml_half d[8];                            // one scale per 128 weights: d[i/128]
+} block_tq1_0r_1024;
+static_assert(sizeof(block_tq1_0r_1024) == 8 * sizeof(ggml_half) + 4 * (QK_K / 64) + 4 * ((QK_K - 4 * QK_K / 64) / 5), "wrong tq1_0r_1024 block size/padding");
+
+// Packed multi-plane ternary blocks: K planes of the base block for the same weights, back to back.
+// The weight is the sum of the planes. The bytes of a packed block are exactly the bytes of the K
+// separate base blocks, so the size is K times the base type.
+typedef struct { block_tq1_0r_1024 p[2]; } block_tq1_0r_1024_x2;
+typedef struct { block_tq1_0r_1024 p[3]; } block_tq1_0r_1024_x3;
+typedef struct { block_tq1_0r_1024 p[4]; } block_tq1_0r_1024_x4;
+static_assert(sizeof(block_tq1_0r_1024_x4) == 4 * sizeof(block_tq1_0r_1024), "wrong tq1_0r_1024_x4 block size/padding");
+// TQ1_0R_1024 + AWSRC (arXiv 2608.23144, AWSRC-U: C = 128, P = 2, b = 4): the primary TQ1_0R_1024 block plus
+// one 7-byte record per 128-weight tile of the rotated basis (the basis the trits live in). Record r of tile g:
+// bytes 0..3 = 32-bit seed (little endian), byte 4 = two signed 4-bit coefficients (q0 low nibble, q1 high),
+// byte 5 = signed exponent e, byte 6 = flags (bit 0: record active). The seed regenerates two orthonormal
+// columns b0, b1 of a signed, permuted Sylvester-Hadamard matrix of size 128 (ggml_tq1_0r_aw_tile), and the
+// tile adds 2^e * (q0 * b0 + q1 * b1) to d[g] * t before the inverse rotation.
+#define QK_TQ1_0R_AW 1024
+#define TQ1_0R_AW_REC 7
+typedef struct {
+    block_tq1_0r_1024 p;
+    uint8_t aw[8][TQ1_0R_AW_REC];
+} block_tq1_0r_aw;
+static_assert(sizeof(block_tq1_0r_aw) == sizeof(block_tq1_0r_1024) + 8 * TQ1_0R_AW_REC, "wrong tq1_0r_aw block size/padding");
+
+typedef struct { block_tq1_0 p[2]; } block_tq1_0_x2;
+typedef struct { block_tq1_0 p[3]; } block_tq1_0_x3;
+typedef struct { block_tq1_0 p[4]; } block_tq1_0_x4;
+static_assert(sizeof(block_tq1_0_x4) == 4 * sizeof(block_tq1_0), "wrong tq1_0_x4 block size/padding");
+
 // 2.0625 bpw
 typedef struct {
     uint8_t qs[QK_K/4]; // 2 bits per element
     ggml_half d;
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+// Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)
+    uint8_t qh[QK_PTQ1_0 / 64];                       // 4 elements per byte
+    ggml_half d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
 //
 // Super-block quantization structures

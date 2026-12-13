@@ -74,7 +74,20 @@ const std::vector<std::string> type_names = {
     "nvfp4",
     "tq1_0",
     "tq2_0",
+    "ptq1_0",
     "bf16",
+};
+
+// TQ1_0R_1024 and the packed multi-plane ternary types: only mat-vec, dequant and get_rows shaders are
+// built for them (mat-mat goes through dequant to f16)
+const std::vector<std::string> tq_plane_type_names = {
+    "tq1_0r_1024",
+    "tq1_0r_1024_x2",
+    "tq1_0r_1024_x3",
+    "tq1_0r_1024_x4",
+    "tq1_0_x2",
+    "tq1_0_x3",
+    "tq1_0_x4",
 };
 
 enum MatMulIdType {
@@ -632,8 +645,12 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 #endif
 
         if (!f16acc && coopmat && (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q8_0" || tname == "iq4_nl" || tname == "iq4_xs" || tname == "mxfp4"
-                     || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "nvfp4")) {
+                     || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "nvfp4" || tname == "tq1_0" || tname == "ptq1_0")) {
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}), fp16, coopmat, coopmat2, f16acc);
+            // expert matmul with the residual expert plane fused in (second K pass over W2[map[expert]])
+            if (tname == "tq1_0" && matmul_id_type == MatMulIdType::SUBGROUP) {
+                string_to_spv(shader_name + "_" + tname + "_q8_1_res", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}, {"MUL_MAT_ID_RES", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            }
         }
 
         if (is_lut_quant(tname)) {
@@ -675,6 +692,43 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 
         if (!coopmat2) {
             string_to_spv(shader_name + "_quant_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"MULMAT_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+        }
+    }
+
+    // TQ1_0R_1024 and its packed planes: weights decoded in the rotated domain (load_a_to_shmem in mul_mm_funcs.glsl),
+    // the caller rotates B with rot_y_tq1_0r_1024.comp first
+    for (const auto& tname : tq_plane_type_names) {
+        if (coopmat2) {
+            continue;
+        }
+        if (!string_starts_with(tname, "tq1_0r_1024")) {
+            // packed TQ1_0 planes: int8 coopmat path only
+            if (!f16acc && coopmat) {
+                const std::map<std::string, std::string> ftd = {
+                    {"FLOAT_TYPE",   FLOAT_TYPE(1, tname)},
+                    {"FLOAT_TYPEV2", FLOAT_TYPE(2, tname)},
+                    {"FLOAT_TYPEV4", FLOAT_TYPE(4, tname)},
+                    {"FLOAT_TYPEV8", FLOAT_TYPE(8, tname)},
+                };
+                string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, ftd), {{"DATA_A_" + to_uppercase(tname), "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}), fp16, coopmat, coopmat2, f16acc);
+            }
+            continue;
+        }
+        const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+        const std::map<std::string, std::string> float_type_dict = {
+            {"FLOAT_TYPE",   FLOAT_TYPE(1, tname)},
+            {"FLOAT_TYPEV2", FLOAT_TYPE(2, tname)},
+            {"FLOAT_TYPEV4", FLOAT_TYPE(4, tname)},
+            {"FLOAT_TYPEV8", FLOAT_TYPE(8, tname)},
+        };
+        string_to_spv(shader_name + "_" + tname + "_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "8"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+        string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "8"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+        // int8 coopmat path: B rotated and quantized to q8_1 by rot_q8_1_tq1_0r_1024.comp
+        if (!f16acc && coopmat) {
+            string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}), fp16, coopmat, coopmat2, f16acc);
+            if (tname == "tq1_0r_1024" && matmul_id_type == MatMulIdType::SUBGROUP) {
+                string_to_spv(shader_name + "_" + tname + "_q8_1_res", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}, {"MUL_MAT_ID_RES", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            }
         }
     }
 }
@@ -783,7 +837,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0" || tname == "ptq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
@@ -814,7 +868,7 @@ void process_shaders() {
 
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {
+        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs" || tname == "ptq1_0") {
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
@@ -843,6 +897,58 @@ void process_shaders() {
         }
         string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
     }
+
+    for (const auto& tname : tq_plane_type_names) {
+        const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+        const bool r1024 = string_starts_with(tname, "tq1_0r_1024");
+        const std::string mmv = r1024 ? "mul_mat_vec_tq1_0r_1024.comp" : "mul_mat_vec_tq1_0.comp";
+        const std::map<std::string, std::string> mmv_dict = merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+        for (const std::string pfx : {"mul_mat_vec_", "mul_mat_vec_id_"}) {
+            const std::map<std::string, std::string> d = pfx == std::string("mul_mat_vec_id_") ? merge_maps(mmv_dict, {{"MUL_MAT_ID", "1"}}) : mmv_dict;
+            string_to_spv(pfx + tname + "_f32_f32", mmv, d);
+            string_to_spv(pfx + tname + "_f32_f32_subgroup", mmv, merge_maps(d, {{"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv(pfx + tname + "_f32_f32_subgroup_no_shmem", mmv, merge_maps(d, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        if (r1024) { // int8 dot products, activation from rot_q8_tq1_0r_1024.comp
+            const std::map<std::string, std::string> qd = merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "uint"}, {"D_TYPE", "float"}});
+            for (const std::string pfx : {"mul_mat_vec_", "mul_mat_vec_id_"}) {
+                const std::map<std::string, std::string> d = pfx == std::string("mul_mat_vec_id_") ? merge_maps(qd, {{"MUL_MAT_ID", "1"}}) : qd;
+                const std::string nm = pfx + tname + "_q8_f32";
+                string_to_spv(nm, "mul_mat_vec_tq1_0r_1024_q8.comp", d);
+                string_to_spv(nm + "_subgroup", "mul_mat_vec_tq1_0r_1024_q8.comp", merge_maps(d, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv(nm + "_subgroup_no_shmem", "mul_mat_vec_tq1_0r_1024_q8.comp", merge_maps(d, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            }
+        }
+#endif
+        if (r1024) {
+            string_to_spv("dequant_" + tname, "dequant_tq1_0r_1024.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
+        } else {
+            string_to_spv("dequant_" + tname, "dequant_tq1_0.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}, {"TQ1_0_DEQUANT_ITERS", "16"}}));
+        }
+        string_to_spv("get_rows_" + tname, "get_rows_quant.comp", merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
+        string_to_spv("get_rows_" + tname + "_f32", "get_rows_quant.comp", merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
+    }
+    // TQ1_0R_AW (TQ1_0R_1024 + AWSRC records): f32 mat-vec on the rotated activation and dequant; mat-mat goes
+    // through dequant to f16, get_rows is not supported
+    {
+        const std::map<std::string, std::string> mmv_dict = merge_maps(base_dict, {{"DATA_A_TQ1_0R_AW", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+        for (const std::string pfx : {"mul_mat_vec_", "mul_mat_vec_id_"}) {
+            const std::map<std::string, std::string> d = pfx == std::string("mul_mat_vec_id_") ? merge_maps(mmv_dict, {{"MUL_MAT_ID", "1"}}) : mmv_dict;
+            string_to_spv(pfx + "tq1_0r_aw_f32_f32", "mul_mat_vec_tq1_0r_aw.comp", d);
+            string_to_spv(pfx + "tq1_0r_aw_f32_f32_subgroup", "mul_mat_vec_tq1_0r_aw.comp", merge_maps(d, {{"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv(pfx + "tq1_0r_aw_f32_f32_subgroup_no_shmem", "mul_mat_vec_tq1_0r_aw.comp", merge_maps(d, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        string_to_spv("dequant_tq1_0r_aw", "dequant_tq1_0r_aw.comp", merge_maps(base_dict, {{"DATA_A_TQ1_0R_AW", "1"}, {"D_TYPE", "float16_t"}}));
+    }
+    // activation rotation of the TQ1_0R_1024 types
+    string_to_spv("rot_y_tq1_0r_1024_f32", "rot_y_tq1_0r_1024.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    // f16 output: half the B traffic of the float mul_mm of the TQ1_0R_1024 types (the _f16 matmul variants)
+    string_to_spv("rot_y_tq1_0r_1024_f16", "rot_y_tq1_0r_1024.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("rot_q8_tq1_0r_1024", "rot_q8_tq1_0r_1024.comp", {});
+    string_to_spv("rot_q8_1_tq1_0r_1024", "rot_q8_1_tq1_0r_1024.comp", {});
+#endif
 
     string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});
 
@@ -1112,6 +1218,10 @@ void process_shaders() {
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("fwht_f32", "fwht.comp", {});
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"FWHT_SHMEM", "1"}});
+    // online Kronecker rotation and per-row shift
+    string_to_spv("kron_rot_f32", "kron_rot.comp", {});
+    string_to_spv("kron_rot_f16r_f32", "kron_rot.comp", {{"R_F16", "1"}});
+    string_to_spv("row_shift_f32", "row_shift.comp", {});
     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
@@ -1335,6 +1445,47 @@ void write_output_files() {
         src << len.str();
     }
 
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    for (const auto& tname : tq_plane_type_names) {
+        if (!string_starts_with(tname, "tq1_0r_1024")) {
+            continue;
+        }
+        for (const std::string pfx : {"", "id_"}) {
+            const std::string arr = "arr_dmmv_" + pfx + tname + "_q8_f32";
+            const std::string nm  = "mul_mat_vec_" + pfx + tname + "_q8_f32";
+            hdr << "extern const void * " << arr << "_data[3];\n";
+            hdr << "extern const uint64_t " << arr << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec_tq1_0r_1024_q8.comp") {
+                src << "const void * " << arr << "_data[3] = {" << nm << "_data, " << nm << "_subgroup_data, " << nm << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t " << arr << "_len[3] = {" << nm << "_len, " << nm << "_subgroup_len, " << nm << "_subgroup_no_shmem_len};\n";
+            }
+        }
+    }
+#endif
+    for (const auto& tname : tq_plane_type_names) {
+        for (const std::string pfx : {"", "id_"}) {
+            const std::string arr = "arr_dmmv_" + pfx + tname + "_f32_f32";
+            const std::string nm  = "mul_mat_vec_" + pfx + tname + "_f32_f32";
+            hdr << "extern const void * " << arr << "_data[3];\n";
+            hdr << "extern const uint64_t " << arr << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * " << arr << "_data[3] = {" << nm << "_data, " << nm << "_subgroup_data, " << nm << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t " << arr << "_len[3] = {" << nm << "_len, " << nm << "_subgroup_len, " << nm << "_subgroup_no_shmem_len};\n";
+            }
+        }
+    }
+
+    for (const std::string pfx : {"", "id_"}) {
+        const std::string arr = "arr_dmmv_" + pfx + "tq1_0r_aw_f32_f32";
+        const std::string nm  = "mul_mat_vec_" + pfx + "tq1_0r_aw_f32_f32";
+        hdr << "extern const void * " << arr << "_data[3];\n";
+        hdr << "extern const uint64_t " << arr << "_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * " << arr << "_data[3] = {" << nm << "_data, " << nm << "_subgroup_data, " << nm << "_subgroup_no_shmem_data};\n";
+            src << "const uint64_t " << arr << "_len[3] = {" << nm << "_len, " << nm << "_subgroup_len, " << nm << "_subgroup_no_shmem_len};\n";
+        }
+    }
+
     std::vector<std::string> btypes = {"f16", "f32"};
 
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
@@ -1343,7 +1494,7 @@ void write_output_files() {
 
     for (const std::string& btype : btypes) {
     for (const auto& tname : type_names) {
-        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs") {
+        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs" && tname != "ptq1_0") {
             continue;
         }
         hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";

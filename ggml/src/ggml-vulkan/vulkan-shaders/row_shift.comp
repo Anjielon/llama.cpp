@@ -1,0 +1,67 @@
+#version 450
+
+// Per-row shift of the asymmetric quantizer (W = s*T + mu*1^T).
+//   out[r, i1, i2, i3] = y[r, i1, i2, i3] + mu[r, i1%m1, i2%m2, i3%m3] * sum_k x[k, i1%x1, i2%x2, i3%x3]
+// One workgroup per row of y: tree sum of x in shared memory, then y + mu*s.
+
+#extension GL_EXT_control_flow_attributes : require
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint N;
+    uint K;
+    uint nrows;
+    uint ne1;
+    uint ne2;
+    uint y_nb1; uint y_nb2; uint y_nb3;
+    uint x_ne1; uint x_ne2; uint x_ne3;
+    uint x_nb1; uint x_nb2; uint x_nb3;
+    uint m_ne1; uint m_ne2; uint m_ne3;
+    uint m_nb1; uint m_nb2; uint m_nb3;
+    uint y_off; uint m_off; uint x_off; uint d_off;
+} p;
+
+layout(binding = 0, std430) readonly buffer Y  { float data_y[]; };
+layout(binding = 1, std430) readonly buffer MU { float data_m[]; };
+layout(binding = 2, std430) readonly buffer XX { float data_x[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+shared float red[BLOCK_SIZE];
+
+void main() {
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+
+    for (uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x; row < p.nrows; row += stride) {
+        const uint i1 = row % p.ne1;
+        const uint i2 = (row / p.ne1) % p.ne2;
+        const uint i3 = row / (p.ne1 * p.ne2);
+
+        const uint xb = p.x_off + (i1 % p.x_ne1) * p.x_nb1 + (i2 % p.x_ne2) * p.x_nb2 + (i3 % p.x_ne3) * p.x_nb3;
+        const uint mb = p.m_off + (i1 % p.m_ne1) * p.m_nb1 + (i2 % p.m_ne2) * p.m_nb2 + (i3 % p.m_ne3) * p.m_nb3;
+        const uint yb = p.y_off + i1 * p.y_nb1 + i2 * p.y_nb2 + i3 * p.y_nb3;
+        const uint db = p.d_off + row * p.N;
+
+        float part = 0.0;
+        for (uint k = tid; k < p.K; k += BLOCK_SIZE) {
+            part += data_x[xb + k];
+        }
+        barrier();   // the previous iteration has read red[0]
+        red[tid] = part;
+        barrier();
+        [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                red[tid] += red[tid + s];
+            }
+            barrier();
+        }
+        const float sum = red[0];
+
+        for (uint r = tid; r < p.N; r += BLOCK_SIZE) {
+            data_d[db + r] = data_y[yb + r] + data_m[mb + r] * sum;
+        }
+    }
+}

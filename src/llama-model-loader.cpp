@@ -60,6 +60,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q6_K:      name = LLAMA_FTYPE_PREFIX "Q6_K"; break;
         case LLAMA_FTYPE_MOSTLY_TQ1_0:     name = LLAMA_FTYPE_PREFIX "TQ1_0 - 1.69 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:     name = LLAMA_FTYPE_PREFIX "TQ2_0 - 2.06 bpw ternary"; break;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_0:    name = LLAMA_FTYPE_PREFIX "PTQ1_0 - 1.75 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:    name = LLAMA_FTYPE_PREFIX "IQ2_XS - 2.3125 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_S:     name = LLAMA_FTYPE_PREFIX "IQ2_S - 2.5 bpw"; break;
@@ -721,6 +722,7 @@ llama_model_loader::llama_model_loader(
 
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
+    dequant_on_load_prepare();
 
     fver = (enum llama_fver) gguf_get_version(metadata);
 
@@ -772,6 +774,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q6_K:    ftype = LLAMA_FTYPE_MOSTLY_Q6_K;    break;
             case GGML_TYPE_TQ1_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ1_0;   break;
             case GGML_TYPE_TQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ2_0;   break;
+            case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
             case GGML_TYPE_IQ2_XXS: ftype = LLAMA_FTYPE_MOSTLY_IQ2_XXS; break;
             case GGML_TYPE_IQ2_XS:  ftype = LLAMA_FTYPE_MOSTLY_IQ2_XS;  break;
             case GGML_TYPE_IQ2_S:   ftype = LLAMA_FTYPE_MOSTLY_IQ2_S;   break;
@@ -962,6 +965,19 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, w->ne[0]);
                 ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, w->ne[0]);
                 op_tensor = ggml_set_rows(ctx, a, b, w);
+            } break;
+        case GGML_OP_KRON_ROT:
+            {
+                // w is R1 or R2 (square); probe with R1 = R2 = w
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0] * w->ne[0], 512);
+                op_tensor = ggml_kron_rot(ctx, x, w, w);
+            } break;
+        case GGML_OP_ROW_SHIFT:
+            {
+                // w is mu [N] or [N, n_expert]
+                ggml_tensor * y = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1], 512);
+                ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 512);
+                op_tensor = ggml_row_shift(ctx, y, w, x);
             } break;
         case GGML_OP_MUL_MAT:
             {
@@ -1203,6 +1219,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_op op;
         if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
             op = info.op == GGML_OP_MUL_MAT_ID ? GGML_OP_ADD_ID : GGML_OP_ADD;
+        } else if (tn.suffix != nullptr && (strcmp(tn.suffix, "kron_r1") == 0 || strcmp(tn.suffix, "kron_r2") == 0 ||
+                                             strcmp(tn.suffix, "row_mu") == 0)) {
+            // per-tensor rotation and shift, checked against the real op
+            // (op NONE would put them in the first buffer of the list, even CPU_REPACK, which cannot copy them)
+            op = strcmp(tn.suffix, "row_mu") == 0 ? GGML_OP_ROW_SHIFT : GGML_OP_KRON_ROT;
         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {
             op = GGML_OP_MUL_MAT_ID;
@@ -1247,9 +1268,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // check overrides
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
+            const auto source = split_weight_sources.find(tensor_name);
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
-                if (std::regex_search(tensor_name, pattern)) {
+                if (std::regex_search(tensor_name, pattern) ||
+                        (source != split_weight_sources.end() && std::regex_search(source->second, pattern))) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
@@ -1400,6 +1423,58 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+bool llama_model_loader::has_buft_override(const std::string & name) const {
+    for (const auto * o = tensor_buft_overrides; o && o->pattern != nullptr; ++o) {
+        if (std::regex_search(name, std::regex(o->pattern))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_model_loader::split_weight_rows(const std::string & name, const std::vector<int64_t> & row_starts,
+                                           const std::vector<std::string> & piece_names) {
+    if (piece_names.empty() || weights_map.count(piece_names[0])) {
+        return;
+    }
+    auto it = weights_map.find(name);
+    if (it == weights_map.end()) {
+        throw std::runtime_error(format("%s: tensor '%s' not found", __func__, name.c_str()));
+    }
+    const llama_tensor_weight w = it->second;
+    const ggml_tensor * src = w.tensor;
+    if (ggml_n_dims(src) > 2 || row_starts.size() != piece_names.size() + 1 || row_starts.front() < 0 ||
+            row_starts.back() > src->ne[1]) {
+        throw std::runtime_error(format("%s: invalid row ranges for '%s'", __func__, name.c_str()));
+    }
+
+    ggml_init_params params = { ggml_tensor_overhead() * piece_names.size(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        throw std::runtime_error(format("%s: failed to create ggml context", __func__));
+    }
+    contexts.emplace_back(ctx);
+
+    const size_t row_size = ggml_row_size(src->type, src->ne[0]);
+    weights_map.erase(it);
+    n_tensors  -= 1;
+    n_elements -= ggml_nelements(src);
+    n_bytes    -= ggml_nbytes(src);
+    for (size_t k = 0; k < piece_names.size(); ++k) {
+        const int64_t rows = row_starts[k + 1] - row_starts[k];
+        if (rows <= 0) {
+            throw std::runtime_error(format("%s: empty row range %zu for '%s'", __func__, k, name.c_str()));
+        }
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, src->type, src->ne[0], rows);
+        ggml_set_name(t, piece_names[k].c_str());
+        weights_map.emplace(piece_names[k], llama_tensor_weight(w.idx, w.offs + (size_t) row_starts[k] * row_size, t));
+        split_weight_sources.emplace(piece_names[k], name);
+        n_tensors  += 1;
+        n_elements += ggml_nelements(t);
+        n_bytes    += ggml_nbytes(t);
+    }
 }
 
 void llama_model_loader::done_getting_tensors(bool partial) const {
@@ -1710,6 +1785,44 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
+        if (auto itd = dequant_on_load.find(ggml_get_name(cur)); itd != dequant_on_load.end()) {   // stored quantized, used as F32
+            const dequant_on_load_info & di = itd->second;
+            std::vector<uint8_t> raw;
+            const uint8_t * src = nullptr;
+            ggml_backend_buffer_t buf_mmap = nullptr;
+            if (use_mmap) {
+                src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+                // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
+                for (const auto & buf : bufs) {
+                    const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
+                    if (base && base <= src && src + di.nbytes_src <= base + ggml_backend_buffer_get_size(buf)) {
+                        buf_mmap = buf;
+                        break;
+                    }
+                }
+            } else {
+                raw.resize(di.nbytes_src);
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(raw.data(), di.nbytes_src);
+                src = raw.data();
+            }
+            if (cur->data == nullptr && buf_mmap) {
+                throw std::runtime_error(format("tensor '%s': dequant-on-load into a CPU mmap buffer is not "
+                    "supported (use --no-mmap or offload the layer to the GPU)", ggml_get_name(cur)));
+            }
+            std::vector<float> f32;
+            dequant_on_load_values(ggml_get_name(cur), src, f32, ggml_nelements(cur));
+            GGML_ASSERT(f32.size() * sizeof(float) == n_size);
+            if (cur->buffer && ggml_backend_buffer_is_host(cur->buffer)) {
+                memcpy(cur->data, f32.data(), n_size);
+            } else {
+                ggml_backend_tensor_set(cur, f32.data(), 0, n_size);
+            }
+            size_done += n_size;
+            continue;
+        }
+
         const bool from_mapping = use_mmap || lazy.has(cur);
 
         if (from_mapping) {
@@ -1900,5 +2013,82 @@ void llama_model_loader::print_info() const {
         LLAMA_LOG_INFO("%s: file size   = %.2f MiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0,        n_bytes*8.0/n_elements);
     } else {
         LLAMA_LOG_INFO("%s: file size   = %.2f GiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0/1024.0, n_bytes*8.0/n_elements);
+    }
+}
+
+
+// ───────────── dequant-on-load: small tensors stored quantized in the file, used by the graph as F32 ─────────────
+// Key "dequant_on_load.tensors": array of strings "name|ne0|ne1|mode", mode = copy | truncate | truncate_negexp |
+// transposed. The tensor is read with its stored type and expanded to F32 [ne0, ne1] while loading.
+void llama_model_loader::dequant_on_load_prepare() {
+    static const char * const key = "dequant_on_load.tensors";
+    const int k = gguf_find_key(metadata, key);
+    if (k < 0) {
+        return;
+    }
+    if (gguf_get_kv_type(metadata, k) != GGUF_TYPE_ARRAY || gguf_get_arr_type(metadata, k) != GGUF_TYPE_STRING) {
+        throw std::runtime_error(format("%s: expected an array of strings", key));
+    }
+    const size_t n = gguf_get_arr_n(metadata, k);
+    for (size_t i = 0; i < n; ++i) {
+        const std::string entry = gguf_get_arr_str(metadata, k, i);
+        char name[512]; long long ne0 = 0, ne1 = 0; char mode[64];
+        if (sscanf(entry.c_str(), "%511[^|]|%lld|%lld|%63s", name, &ne0, &ne1, mode) != 4 || ne0 <= 0 || ne1 <= 0) {
+            throw std::runtime_error(format("%s: malformed entry '%s'", key, entry.c_str()));
+        }
+        auto it = weights_map.find(name);
+        if (it == weights_map.end()) {
+            throw std::runtime_error(format("%s: tensor '%s' not found", key, name));
+        }
+        ggml_tensor * t = it->second.tensor;
+        const auto * tr = ggml_get_type_traits(t->type);
+        if (tr->to_float == nullptr || !ggml_is_quantized(t->type)) {
+            throw std::runtime_error(format("%s: '%s' has type %s without dequantization", key, name, ggml_type_name(t->type)));
+        }
+        dequant_on_load_info di;
+        di.type_src   = t->type;
+        di.nbytes_src = ggml_nbytes(t);
+        di.ne_src[0]  = t->ne[0];
+        di.ne_src[1]  = t->ne[1] * t->ne[2] * t->ne[3];
+        di.mode       = mode;
+        const int64_t n_src = di.ne_src[0] * di.ne_src[1];
+        const int64_t n_dst = ne0 * ne1;
+        const bool ok = (di.mode == "copy" && n_src == n_dst) ||
+                        ((di.mode == "truncate" || di.mode == "truncate_negexp") && n_src >= n_dst) ||
+                        (di.mode == "transposed" && di.ne_src[0] == ne1 && di.ne_src[1] == ne0);
+        if (!ok) {
+            throw std::runtime_error(format("%s: '%s' shape %lldx%lld incompatible with %lldx%lld for mode %s",
+                key, name, (long long) di.ne_src[0], (long long) di.ne_src[1], ne0, ne1, mode));
+        }
+        t->type  = GGML_TYPE_F32;
+        t->ne[0] = ne0; t->ne[1] = ne1; t->ne[2] = 1; t->ne[3] = 1;
+        t->nb[0] = sizeof(float);
+        t->nb[1] = t->nb[0] * ne0;
+        t->nb[2] = t->nb[1] * ne1;
+        t->nb[3] = t->nb[2];
+        dequant_on_load[name] = di;
+    }
+    LLAMA_LOG_INFO("%s: %zu quantized tensors dequantized on load (%s)\n", __func__, dequant_on_load.size(), key);
+}
+
+void llama_model_loader::dequant_on_load_values(const std::string & name, const uint8_t * src, std::vector<float> & dst, int64_t n_dst) const {
+    const dequant_on_load_info & di = dequant_on_load.at(name);
+    const int64_t n_src = di.ne_src[0] * di.ne_src[1];
+    std::vector<float> tmp(n_src);
+    ggml_get_type_traits(di.type_src)->to_float(src, tmp.data(), n_src);
+    dst.resize(n_dst);
+    if (di.mode == "transposed") {
+        const int64_t a = di.ne_src[0], b = di.ne_src[1];       // src [row j < b][column i < a] -> dst [row i][column j]
+        for (int64_t j = 0; j < b; ++j) {
+            for (int64_t i = 0; i < a; ++i) {
+                dst[i * b + j] = tmp[j * a + i];
+            }
+        }
+    } else {
+        for (int64_t i = 0; i < n_dst; ++i) {
+            // exp in double, then rounded to float: deterministic and equal to numpy float64 (libm expf differs
+            // by 1 ulp from numpy float32 on a sizeable fraction of the values, which breaks bit-exact comparisons)
+            dst[i] = di.mode == "truncate_negexp" ? (float) (-exp((double) tmp[i])) : tmp[i];
+        }
     }
 }

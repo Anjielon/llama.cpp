@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 
@@ -689,7 +690,16 @@ void ggml_compute_forward_add(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1147,7 +1157,16 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1279,7 +1298,16 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -4823,7 +4851,16 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5149,7 +5186,16 @@ void ggml_compute_forward_set(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5375,7 +5421,16 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -6136,7 +6191,16 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ1_0R_1024:
+        case GGML_TYPE_TQ1_0R_1024_X2:
+        case GGML_TYPE_TQ1_0R_1024_X3:
+        case GGML_TYPE_TQ1_0R_1024_X4:
+        case GGML_TYPE_TQ1_0R_AW:
+        case GGML_TYPE_TQ1_0_X2:
+        case GGML_TYPE_TQ1_0_X3:
+        case GGML_TYPE_TQ1_0_X4:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -12507,6 +12571,105 @@ void ggml_compute_forward_lightning_indexer(
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
+        }
+    }
+}
+
+// ── online Kronecker rotation (arXiv 2606.13054) and per-row shift ─────────────────────────────
+// CPU reference. Summation order: first T = X R2^T (sum over increasing b), then Y = R1 T (sum over
+// increasing a), in float; the Vulkan kernel follows the same order.
+
+static float ggml_kron_rot_get(const ggml_tensor * r, int64_t idx) {
+    return r->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) r->data)[idx])
+                                    : ((const float *) r->data)[idx];
+}
+
+void ggml_compute_forward_kron_rot(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x  = dst->src[0];
+    const ggml_tensor * r1 = dst->src[1];
+    const ggml_tensor * r2 = dst->src[2];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int64_t n1   = r1->ne[0];
+    const int64_t n2   = r2->ne[0];
+    const int64_t B    = n1 * n2;
+    const int64_t K    = x->ne[0];
+    const int64_t nblk = K / B;
+    const int64_t ne1 = x->ne[1], ne2 = x->ne[2], ne3 = x->ne[3];
+    const int64_t nrows  = ne1 * ne2 * ne3;
+    const int64_t nitems = nrows * nblk;
+
+    // matrices converted to float once per call and per thread (64x64 = 16 KB)
+    std::vector<float> R1((size_t) (n1 * n1)), R2((size_t) (n2 * n2)), T((size_t) B);
+    for (int64_t i = 0; i < n1 * n1; ++i) R1[i] = ggml_kron_rot_get(r1, i);
+    for (int64_t i = 0; i < n2 * n2; ++i) R2[i] = ggml_kron_rot_get(r2, i);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t it = ith; it < nitems; it += nth) {
+        const int64_t row = it / nblk;
+        const int64_t blk = it % nblk;
+        const int64_t i1 = row % ne1;
+        const int64_t i2 = (row / ne1) % ne2;
+        const int64_t i3 = row / (ne1 * ne2);
+
+        const float * X = (const float *) ((const char *) x->data + i1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]) + blk*B;
+        float       * Y = (float *) dst->data + row*K + blk*B;
+
+        for (int64_t a = 0; a < n1; ++a) {
+            for (int64_t j = 0; j < n2; ++j) {
+                float acc = 0.0f;
+                for (int64_t b = 0; b < n2; ++b) {
+                    acc += X[a*n2 + b] * R2[j*n2 + b];
+                }
+                T[a*n2 + j] = acc;
+            }
+        }
+        for (int64_t i = 0; i < n1; ++i) {
+            for (int64_t j = 0; j < n2; ++j) {
+                float acc = 0.0f;
+                for (int64_t a = 0; a < n1; ++a) {
+                    acc += R1[i*n1 + a] * T[a*n2 + j];
+                }
+                Y[i*n2 + j] = acc;
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_row_shift(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * y  = dst->src[0];
+    const ggml_tensor * mu = dst->src[1];
+    const ggml_tensor * x  = dst->src[2];
+
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int64_t N = y->ne[0];
+    const int64_t K = x->ne[0];
+    const int64_t ne1 = y->ne[1], ne2 = y->ne[2], ne3 = y->ne[3];
+    const int64_t nrows = ne1 * ne2 * ne3;
+
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        const int64_t i1 = row % ne1;
+        const int64_t i2 = (row / ne1) % ne2;
+        const int64_t i3 = row / (ne1 * ne2);
+
+        const float * xr = (const float *) ((const char *) x->data
+            + (i1 % x->ne[1])*x->nb[1] + (i2 % x->ne[2])*x->nb[2] + (i3 % x->ne[3])*x->nb[3]);
+        const float * mr = (const float *) ((const char *) mu->data
+            + (i1 % mu->ne[1])*mu->nb[1] + (i2 % mu->ne[2])*mu->nb[2] + (i3 % mu->ne[3])*mu->nb[3]);
+        const float * yr = (const float *) ((const char *) y->data + i1*y->nb[1] + i2*y->nb[2] + i3*y->nb[3]);
+        float       * dr = (float *) dst->data + row*N;
+
+        float s = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            s += xr[k];
+        }
+        for (int64_t r = 0; r < N; ++r) {
+            dr[r] = yr[r] + mr[r] * s;
         }
     }
 }

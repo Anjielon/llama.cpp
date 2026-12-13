@@ -584,3 +584,50 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     return sum;
 }
 #endif
+
+#if defined(DATA_A_PTQ1_0)
+// ib is the index of a 32-element q8_1 block, four per PTQ1_0 block
+FLOAT_TYPE get_dm(uint ib) {
+    return FLOAT_TYPE(unpackHalf2x16(data_a_packed32[ib / 4].qh_d).y);
+}
+
+// Base-3 digit t of each byte of w, as int8x4 in {0, 1, 2}: c = byte * 3^t mod 256, digit = (3 * c) >> 8.
+// Bytes 0,2 and 1,3 are processed in the two 16-bit lanes of a word: 255 * 81 * 3 < 65536, so no carry
+// crosses a lane, and the digit lands in bits 8..9 of its lane.
+int32_t ptq1_0_digits(const uint w, const uint pow3) {
+    const uint c02 = ((w & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    const uint c13 = (((w >> 8) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+    return int32_t((((c02 * 3u) >> 8) & 0x00FF00FFu) | ((c13 * 3u) & 0xFF00FF00u));
+}
+
+uint ptq1_0_pow3(const uint t) {
+    return t < 4u ? ((0x1B090301u >> (8u * t)) & 0xFFu) : 81u;
+}
+
+// iqs selects elements 16*i .. 16*i + 15 of the PTQ1_0 block, i in 0..7. Elements 0..79 are digit i of
+// qs[0..15] (16*t + m). Elements 80..119 are digit t of qs[16..23] (80 + 8*t + m - 16). Elements 120..127
+// are digit t of qh[h] (120 + 2*t + h). Word and digit are selected arithmetically, so neighbouring
+// threads (different i) do not diverge.
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a / 4;
+    const uint i = 2 * (ib_a % 4) + iqs;
+    const bool c0 = i < 5;
+
+    // qh bytes h0, h1 laid out as (h0, h1, 3*h0, 3*h1) mod 256: digits (0, 0, 1, 1) with 3^0, (2, 2, 3, 3) with 3^2
+    const uint qh = data_a_packed32[ib].qh_d & 0xFFFFu;
+    const uint qhw = qh | ((((qh & 0xFFu) * 3u) & 0xFFu) << 16) | ((((qh >> 8) * 3u) & 0xFFu) << 24);
+
+    int32_t q_sum = 0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const bool from_qh = i == 7 && j >= 2;
+        const uint w = c0 ? j : 4 + (j & 1);
+        const uint t = c0 ? i : 2 * (i - 5) + (j >> 1);
+        const uint word = from_qh ? qhw : data_a_packed32[ib].qs[w];
+        const uint p = from_qh ? (j == 2 ? 1u : 9u) : ptq1_0_pow3(t);
+        q_sum += dotPacked4x8EXT(ptq1_0_digits(word, p), cache_b_qs[j]);
+    }
+
+    // trit = digit - 1: subtract half of the sum of the 32-element q8_1 block per 16-element call
+    return FLOAT_TYPE(get_dm(ib_a) * (float(q_sum) * cache_b_ds.x - cache_b_ds.y / 2.0));
+}
+#endif

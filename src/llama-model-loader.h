@@ -10,6 +10,7 @@
 #include "ggml-cpp.h"
 
 #include <cstddef>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -34,6 +35,9 @@ struct llama_model_loader {
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
+
+        // a row range of a weight already in the index (split_weight_rows)
+        llama_tensor_weight(uint16_t idx, size_t offs, ggml_tensor * tensor) : idx(idx), offs(offs), tensor(tensor) {}
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
@@ -122,6 +126,7 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+    std::unordered_map<std::string, std::string> split_weight_sources;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -137,6 +142,19 @@ struct llama_model_loader {
     size_t size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+
+    // tensors stored QUANTIZED in the file but used by the graph as F32 (norms, ssm_a, ssm_dt, ssm_conv1d, q/k
+    // gains): they are DEQUANTIZED while loading. Listed in the GGUF key "dequant_on_load.tensors"
+    // (strings "name|ne0|ne1|mode", mode = copy | truncate | truncate_negexp | transposed).
+    struct dequant_on_load_info {
+        ggml_type   type_src;
+        size_t      nbytes_src;
+        int64_t     ne_src[2];
+        std::string mode;
+    };
+    std::unordered_map<std::string, dequant_on_load_info> dequant_on_load;
+    void dequant_on_load_prepare();
+    void dequant_on_load_values(const std::string & name, const uint8_t * src, std::vector<float> & dst, int64_t n_dst) const;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -237,6 +255,16 @@ struct llama_model_loader {
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
     void done_getting_tensors(bool partial = false) const;
+
+    // true if a --override-tensor pattern matches the tensor name
+    bool has_buft_override(const std::string & name) const;
+
+    // Replaces the 2-D weight `name` by one weight per row range [row_starts[k], row_starts[k+1]), named
+    // piece_names[k], each reading its rows straight from the file. A table larger than the largest buffer a
+    // device can allocate (e.g. a 20 GiB gather table on Vulkan) can then be placed on that device in pieces.
+    // Does nothing if the pieces already exist (a second load_tensors() on the same loader).
+    void split_weight_rows(const std::string & name, const std::vector<int64_t> & row_starts,
+                           const std::vector<std::string> & piece_names);
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 

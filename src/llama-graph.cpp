@@ -16,6 +16,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
+#include "llama-kron-rot.h"
 
 #include <cassert>
 #include <cmath>
@@ -1509,6 +1510,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
+    rexp             (params.rexp),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1562,13 +1564,67 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     return x;
 }
 
+// ── online Kronecker rotation of the activations (arXiv 2606.13054) ─────────────────────────
+ggml_tensor * llm_graph_context::build_kron_rot(ggml_tensor * cur, ggml_tensor * r1, ggml_tensor * r2) const {
+    // the same activation seen with different shapes (2D router, 3D experts): rotate it once
+    ggml_tensor * base = cur;
+    while (base->op == GGML_OP_RESHAPE && base->src[0] != nullptr && base->src[0]->ne[0] == cur->ne[0] &&
+           ggml_is_contiguous(base->src[0])) {   // same row: the per-row rotation is the same
+        base = base->src[0];
+    }
+    if (base != cur) {
+        ggml_tensor * xr = build_kron_rot(base, r1, r2);
+        return ggml_reshape(ctx0, xr, cur);
+    }
+    const std::array<const ggml_tensor *, 3> key = { cur, r1, r2 };
+    auto it = kron_rot_cache.find(key);
+    if (it != kron_rot_cache.end()) {
+        return it->second;
+    }
+    ggml_tensor * xr;
+    if (llama_kron_rot_fused_op()) {
+        ggml_tensor * x = cur->nb[0] == sizeof(float) ? cur : ggml_cont(ctx0, cur);
+        xr = ggml_kron_rot(ctx0, x, r1, r2);
+    } else {
+        // reference with existing ops: X (n2 x n1 per block) -> T = X R2^T -> Y = R1 T
+        const int64_t n1 = r1->ne[0], n2 = r2->ne[0];
+        const int64_t nb = ggml_nelements(cur) / (n1 * n2);
+        // R in F32: with an F16 R the mul_mat would bring the activation to F16 (error ~3e-4 per rotation)
+        if (r1->type != GGML_TYPE_F32) { r1 = ggml_cast(ctx0, r1, GGML_TYPE_F32); }
+        if (r2->type != GGML_TYPE_F32) { r2 = ggml_cast(ctx0, r2, GGML_TYPE_F32); }
+        ggml_tensor * x  = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        x = ggml_reshape_3d(ctx0, x, n2, n1, nb);                               // [b, a, blk]
+        ggml_tensor * t  = ggml_mul_mat(ctx0, r2, x);                           // [j, a, blk] = T[a][j]
+        t = ggml_cont(ctx0, ggml_transpose(ctx0, t));                           // [a, j, blk]
+        ggml_tensor * y  = ggml_mul_mat(ctx0, r1, t);                           // [i, j, blk] = Y[i][j]
+        y = ggml_cont(ctx0, ggml_transpose(ctx0, y));                           // [j, i, blk]
+        xr = ggml_reshape_4d(ctx0, y, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+    }
+    kron_rot_cache[key] = xr;
+    return xr;
+}
+
+ggml_tensor * llm_graph_context::build_kron_rot_shift(ggml_tensor * y, ggml_tensor * mu, ggml_tensor * xr) const {
+    if (llama_kron_rot_fused_op()) {
+        return ggml_row_shift(ctx0, y, mu, xr);
+    }
+    ggml_tensor * s = ggml_sum_rows(ctx0, xr);                                  // [1, ...]
+    ggml_tensor * m = ggml_repeat(ctx0, mu, y);                                 // [N, ...]
+    return ggml_add(ctx0, y, ggml_mul(ctx0, m, s));
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    // a weight with Kronecker factors reads the online-rotated input x' = (R1 kron R2) x
+    const llama_kron_rot * tw = llama_kron_rot_enabled() ? llama_kron_rot_find(w) : nullptr;
+    ggml_tensor * cur_mm = tw != nullptr ? build_kron_rot(cur, tw->r1, tw->r2) : build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    if (tw != nullptr && tw->mu != nullptr && llama_kron_rot_shift_enabled()) {
+        res = build_kron_rot_shift(res, tw->mu, cur_mm);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -1647,11 +1703,19 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w_s,
           ggml_tensor * slots) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    const llama_kron_rot * tw = llama_kron_rot_enabled() ? llama_kron_rot_find(w) : nullptr;
+    ggml_tensor * cur_mm = tw != nullptr ? build_kron_rot(cur, tw->r1, tw->r2) : build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
         ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+    if (tw != nullptr && tw->mu != nullptr && llama_kron_rot_shift_enabled()) {
+        // mu [N, n_expert] -> [N, n_used, n_tokens] for the chosen experts (flattened indices)
+        ggml_tensor * ids_c = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
+        ggml_tensor * mus = ggml_get_rows(ctx0, tw->mu, ggml_reshape_1d(ctx0, ids_c, ggml_nelements(ids_c)));
+        mus = ggml_reshape_3d(ctx0, mus, tw->mu->ne[0], ids->ne[0], ids->ne[1]);
+        res = build_kron_rot_shift(res, mus, cur_mm);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -2101,7 +2165,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+ const llm_moe_exps2 * exps2) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2124,7 +2189,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         down_exps_s,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        exps2
     );
 }
 
@@ -2154,7 +2220,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+ const llm_moe_exps2 * exps2) const {
+    ggml_tensor * const rexp_out = build_rexp(cur, il); // optional recovery experts, same input (nullptr: none)
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
@@ -2302,6 +2370,59 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache
     ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
+    // residual plane of the experts: y += mask * W2[ids2] x, with s = map[id] (-1 = no plane for that expert),
+    // mask = step(s + 0.5) and ids2 = s * mask, so that experts without a plane read slot 0 and are zeroed
+    // slot ids of the residual planes: the map holds -1 for the experts without one, and MUL_MAT_ID gives
+    // zero rows for negative ids, so no mask is needed; tensors that share a map share the ids too
+    ggml_tensor * exps2_map_done = nullptr, * exps2_ids = nullptr;
+    // the slot ids are built before the main expert matmul they follow (exps2_prepare), so that the main matmul,
+    // the residual one and their ADD are consecutive graph nodes that a backend can fuse
+    auto exps2_prepare = [&](ggml_tensor * map) {
+        if (map != nullptr && map != exps2_map_done) {
+            const int64_t n_used = selected_experts->ne[0];
+            const int64_t n_tok  = selected_experts->ne[1];
+            ggml_tensor * map_t = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, map, 1, n_expert, 1), 1, n_expert, n_tok, 1);
+            ggml_tensor * s     = ggml_get_rows(ctx0, map_t, selected_experts);                  // [1, n_used, n_tok]
+            exps2_ids      = ggml_cast(ctx0, ggml_reshape_2d(ctx0, s, n_used, n_tok), GGML_TYPE_I32);
+            exps2_map_done = map;
+            // expanded now: otherwise the graph visits the id nodes between the two matmuls
+            ggml_build_forward_expand(gf, exps2_ids);
+        }
+    };
+    auto build_exps2 = [&](ggml_tensor * y, ggml_tensor * w2, ggml_tensor * map, ggml_tensor * x) -> ggml_tensor * {
+        if (map == nullptr) {
+            if (w2->ne[2] == n_expert) {
+                return ggml_add(ctx0, y, build_lora_mm_id(w2, x, selected_experts, nullptr));
+            }
+            // files without a map: an unmapped plane covers the first ne[2] experts (prefix, <arch>.expert_count2);
+            // the others get id -1, i.e. zero rows: ids = (id + 1) * [id < ne[2]] - 1
+            GGML_ASSERT(w2->ne[2] < n_expert);
+            ggml_tensor * f   = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+            ggml_tensor * hot = ggml_step(ctx0, ggml_scale_bias(ctx0, f, -1.0f, (float) w2->ne[2] - 0.5f));
+            ggml_tensor * ids = ggml_scale_bias(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, f, 1.0f, 1.0f), hot), 1.0f, -1.0f);
+            return ggml_add(ctx0, y, build_lora_mm_id(w2, x, ggml_cast(ctx0, ids, GGML_TYPE_I32), nullptr));
+        }
+        exps2_prepare(map);
+        return ggml_add(ctx0, y, build_lora_mm_id(w2, x, exps2_ids, nullptr));
+    };
+    GGML_ASSERT(!(gate_up_exps && exps2 && (exps2->up || exps2->gate || exps2->up3 || exps2->gate3 ||
+                  exps2->up_lr_c[0] || exps2->up_lr_c[1] || exps2->gate_lr_c[0] || exps2->gate_lr_c[1])) &&
+                "residual expert planes need separate gate and up experts");
+    // shared-basis low-rank branch: y += C[e] (D^T x); z = D^T x is computed once per basis and reused
+    // (a single basis may serve both gate and up)
+    ggml_tensor * lr_basis_done = nullptr, * lr_z = nullptr;
+    auto build_lr_branch = [&](ggml_tensor * y, ggml_tensor * d, ggml_tensor * c, ggml_tensor * x) -> ggml_tensor * {
+        if (d == nullptr || c == nullptr) {
+            return y;
+        }
+        if (d != lr_basis_done) {
+            lr_z = ggml_mul_mat(ctx0, d, ggml_reshape_2d(ctx0, x, x->ne[0], x->ne[2]));   // [r, n_tokens]
+            lr_z = ggml_reshape_3d(ctx0, lr_z, lr_z->ne[0], 1, lr_z->ne[1]);               // [r, 1, n_tokens]
+            lr_basis_done = d;
+        }
+        return ggml_add(ctx0, y, build_lora_mm_id(c, lr_z, selected_experts, nullptr));
+    };
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2335,8 +2456,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
+        if (exps2 && exps2->up) {
+            exps2_prepare(exps2->up_map);
+        }
         up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
+
+        if (exps2 && exps2->up) {
+            up = build_exps2(up, exps2->up, exps2->up_map, cur);
+            cb(up, "ffn_moe_up_exps2", il);
+        }
+        if (exps2 && exps2->up3) {
+            up = build_exps2(up, exps2->up3, exps2->up3_map, cur);
+            cb(up, "ffn_moe_up_p3", il);
+        }
+        if (exps2) {
+            for (int b = 0; b < 2; ++b) {
+                if (exps2->up_lr_c[b]) {
+                    up = build_lr_branch(up, exps2->up_lr_d[b], exps2->up_lr_c[b], cur);
+                    cb(up, "ffn_moe_up_lr", il);
+                }
+            }
+        }
 
         if (up_exps_s) {
             cb(up, "ffn_moe_up_scaled", il);
@@ -2348,8 +2489,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
+            ggml_tensor * gate_in = cur;
+            if (exps2 && exps2->gate) {
+                exps2_prepare(exps2->gate_map);
+            }
             cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
+
+            if (exps2 && exps2->gate) {
+                cur = build_exps2(cur, exps2->gate, exps2->gate_map, gate_in);
+                cb(cur, "ffn_moe_gate_exps2", il);
+            }
+            if (exps2 && exps2->gate3) {
+                cur = build_exps2(cur, exps2->gate3, exps2->gate3_map, gate_in);
+                cb(cur, "ffn_moe_gate_p3", il);
+            }
+            if (exps2) {
+                for (int b = 0; b < 2; ++b) {
+                    if (exps2->gate_lr_c[b]) {
+                        cur = build_lr_branch(cur, exps2->gate_lr_d[b], exps2->gate_lr_c[b], gate_in);
+                        cb(cur, "ffn_moe_gate_lr", il);
+                    }
+                }
+            }
         } else {
             cur = up;
         }
@@ -2461,9 +2623,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        if (exps2 && exps2->down) {
+            exps2_prepare(exps2->down_map);
+        }
         experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
+
+        if (exps2 && exps2->down) {
+            experts = build_exps2(experts, exps2->down, exps2->down_map, cur);
+            cb(experts, "ffn_moe_down_exps2", il);
+        }
+        if (exps2 && exps2->down3) {
+            experts = build_exps2(experts, exps2->down3, exps2->down3_map, cur);
+            cb(experts, "ffn_moe_down_p3", il);
+        }
 
         if (amax_src1.scale_s) {
             experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
@@ -2524,7 +2698,74 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     cb(moe_out, "ffn_moe_out", il);
 
+    if (rexp_out) {
+        moe_out = ggml_add(ctx0, moe_out, rexp_out);
+        cb(moe_out, "ffn_moe_out_rexp", il);
+    }
+
     return moe_out;
+}
+
+ggml_tensor * llm_graph_context::build_rexp(ggml_tensor * cur, int il) const {
+    if (rexp == nullptr || il < 0 || (size_t) il >= rexp->size() || !(*rexp)[il].present() || ggml_n_dims(cur) > 2) {
+        return nullptr;
+    }
+    const llm_rexp_layer & L = (*rexp)[il];
+    const int64_t n_embd   = cur->ne[0];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t n_r      = L.down[0]->ne[2];
+    const int64_t k_r      = std::min<int64_t>(n_r, hparams.n_rexp_used > 0 ? hparams.n_rexp_used : 1);
+
+    // router: sum of its planes
+    ggml_tensor * logits = build_lora_mm(L.gate_inp[0], cur); // [n_r, n_tokens]
+    for (int p = 1; p < 3; ++p) {
+        if (L.gate_inp[p]) {
+            logits = ggml_add(ctx0, logits, build_lora_mm(L.gate_inp[p], cur));
+        }
+    }
+    cb(logits, "ffn_rexp_logits", il);
+    ggml_tensor * probs = ggml_soft_max(ctx0, logits);                              // [n_r, n_tokens]
+    ggml_tensor * sel   = ggml_argsort_top_k(ctx0, probs, k_r);                     // [k_r, n_tokens]
+    ggml_tensor * w     = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_r, n_tokens), sel); // [1, k_r, n_tokens]
+    w = ggml_reshape_2d(ctx0, w, k_r, n_tokens);
+    w = ggml_div(ctx0, w, ggml_sum_rows(ctx0, w));                                  // renormalised over the selected
+    w = ggml_reshape_3d(ctx0, w, 1, k_r, n_tokens);
+    cb(w, "ffn_rexp_weights", il);
+
+    auto mm_id = [&](ggml_tensor * const * W, ggml_tensor * x) {
+        ggml_tensor * y = build_lora_mm_id(W[0], x, sel, nullptr);
+        if (W[1]) {
+            y = ggml_add(ctx0, y, build_lora_mm_id(W[1], x, sel, nullptr));
+        }
+        return y;
+    };
+    ggml_tensor * x = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+    ggml_tensor * g = mm_id(L.gate, x);                                             // [n_ff, k_r, n_tokens]
+    ggml_tensor * u = mm_id(L.up,   x);
+    ggml_tensor * a = ggml_swiglu_split(ctx0, g, u);
+    ggml_tensor * o = mm_id(L.down, a);                                             // [n_embd, k_r, n_tokens]
+    o = ggml_mul(ctx0, o, w);
+    ggml_tensor * out = nullptr;
+    for (int64_t i = 0; i < k_r; ++i) {
+        ggml_tensor * v = ggml_view_2d(ctx0, o, n_embd, n_tokens, o->nb[2], i*o->nb[1]);
+        out = out ? ggml_add(ctx0, out, v) : ggml_cont(ctx0, v);
+    }
+    cb(out, "ffn_rexp_out", il);
+
+    if (L.sh_gate[0] && L.sh_up[0] && L.sh_down[0]) {     // shared recovery expert: always on, weight 1
+        auto mm = [&](ggml_tensor * const * W, ggml_tensor * xx) {
+            ggml_tensor * y = build_lora_mm(W[0], xx);
+            if (W[1]) {
+                y = ggml_add(ctx0, y, build_lora_mm(W[1], xx));
+            }
+            return y;
+        };
+        ggml_tensor * sa = ggml_swiglu_split(ctx0, mm(L.sh_gate, cur), mm(L.sh_up, cur));
+        ggml_tensor * so = mm(L.sh_down, sa);
+        cb(so, "ffn_rshexp_out", il);
+        out = ggml_add(ctx0, out, so);
+    }
+    return out;
 }
 
 ggml_tensor * llm_graph_context::build_moe_cache_slots(
@@ -2570,7 +2811,8 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
 }
 
 // input embeddings with optional lora
-ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
+ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale,
+        ggml_tensor * tok_embd_plane2, ggml_tensor * tok_embd_plane3) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
 
@@ -2629,6 +2871,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
+        // optional: extra planes of the table, row = row1 + row2 (+ row3)
+        for (ggml_tensor * plane : { tok_embd_plane2, tok_embd_plane3 }) {
+            if (plane) {
+                cur = ggml_add(ctx0, cur, ggml_get_rows(ctx0, plane, ids));
+            }
+        }
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {

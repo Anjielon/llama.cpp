@@ -977,6 +977,10 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_numerator / VKQ_denominator;
 }
 
+// Set while a 2..8 column speculative-verification batch is computed with the single-column configuration
+// (ncols1 == 1 tiles, one per query column, KV split chosen as for one column): see ggml_cuda_flash_attn_ext.
+inline thread_local bool ggml_cuda_fattn_colinv = false;
+
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -1096,6 +1100,8 @@ void launch_fattn(
     const int gqa_ratio    = Q->ne[2] / K->ne[2];
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+    // column-invariant mode: the KV split must be the one a single query column gets, so count a single column's tiles
+    const int ntiles_dst_split = (ggml_cuda_fattn_colinv && ncols1 == 1) ? ntiles_dst / int(Q->ne[1]) : ntiles_dst;
 
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
@@ -1198,7 +1204,7 @@ void launch_fattn(
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = ntiles_dst_split * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 

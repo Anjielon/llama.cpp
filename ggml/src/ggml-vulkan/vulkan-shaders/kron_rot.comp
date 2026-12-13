@@ -1,0 +1,156 @@
+#version 450
+
+// Online Kronecker rotation of the activations (arXiv 2606.13054).
+//   y[blk*B + i*n2 + j] = sum_a R1[i][a] * ( sum_b X[a][b] * R2[j][b] )     B = n1*n2
+// Two small products instead of a full B x B matrix: for B = 4096 that is 4096*(64+64) MAC
+// instead of 4096*4096. Same summation order as the CPU reference (increasing b, then increasing a).
+//
+// One workgroup = (row, block, group of columns). The columns j of Y are divided among 'split'
+// workgroups (n2 % split == 0): decode has 1-8 rows, and without the split only 1-8 workgroups
+// would run on a 40-CU device. Each workgroup reloads X (B floats) and its rows of R2.
+//
+// Shared memory with a row stride of +1 (no bank conflicts with 32/64 banks).
+
+#extension GL_EXT_control_flow_attributes : require
+
+#define BLOCK_SIZE 256
+#define MAXPER 16                   // 4096 / BLOCK_SIZE
+#define MAXN 64                     // n1, n2 <= 64
+#define SH_X (MAXN * (MAXN + 1))    // X with stride n2+1, then T with stride jc+1
+#define SH_R (MAXN * (MAXN + 1))    // R2^T (rows of the group) then R1 with stride n1+1
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n1;
+    uint n2;
+    uint nblk;
+    uint nitems;   // rows * nblk
+    uint split;
+    uint ne01;
+    uint ne02;
+    uint nb01;     // strides of x in floats
+    uint nb02;
+    uint nb03;
+    uint x_off;    // misalignment offset, in elements
+    uint r1_off;
+    uint r2_off;
+    uint d_off;
+} p;
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+#ifdef R_F16
+layout(binding = 1, std430) readonly buffer R1 { uint data_r1[]; };
+layout(binding = 2, std430) readonly buffer R2 { uint data_r2[]; };
+#else
+layout(binding = 1, std430) readonly buffer R1 { float data_r1[]; };
+layout(binding = 2, std430) readonly buffer R2 { float data_r2[]; };
+#endif
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+shared float shx[SH_X];
+shared float shr[SH_R];
+
+float r1_at(uint idx) {
+#ifdef R_F16
+    const uint e = p.r1_off + idx;
+    const vec2 v = unpackHalf2x16(data_r1[e >> 1]);
+    return (e & 1u) != 0u ? v.y : v.x;
+#else
+    return data_r1[p.r1_off + idx];
+#endif
+}
+
+float r2_at(uint idx) {
+#ifdef R_F16
+    const uint e = p.r2_off + idx;
+    const vec2 v = unpackHalf2x16(data_r2[e >> 1]);
+    return (e & 1u) != 0u ? v.y : v.x;
+#else
+    return data_r2[p.r2_off + idx];
+#endif
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n1  = p.n1;
+    const uint n2  = p.n2;
+    const uint B   = n1 * n2;
+    const uint jc  = n2 / p.split;   // columns of Y per workgroup
+    const uint E   = n1 * jc;        // elements of Y per workgroup
+    const uint sx  = n2 + 1;         // row stride of X in shared memory
+    const uint st  = jc + 1;         // row stride of T
+    const uint sr1 = n1 + 1;         // row stride of R1
+
+    const uint ntot   = p.nitems * p.split;
+    const uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+
+    for (uint w = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x; w < ntot; w += stride) {
+        const uint item = w / p.split;
+        const uint g    = w % p.split;
+        const uint j0   = g * jc;
+        const uint row  = item / p.nblk;
+        const uint blk  = item % p.nblk;
+        const uint i1   = row % p.ne01;
+        const uint i2   = (row / p.ne01) % p.ne02;
+        const uint i3   = row / (p.ne01 * p.ne02);
+
+        const uint xb = p.x_off + i1 * p.nb01 + i2 * p.nb02 + i3 * p.nb03 + blk * B;
+        const uint db = p.d_off + row * (p.nblk * B) + blk * B;
+
+        barrier();   // the previous iteration is done with shx/shr
+        for (uint e = tid; e < B; e += BLOCK_SIZE) {
+            const uint a = e / n2;
+            const uint b = e % n2;
+            shx[a * sx + b] = data_x[xb + e];
+        }
+        // rows j0..j0+jc-1 of R2, transposed: shr[b*jc + jj] = R2[j0+jj][b]
+        for (uint e = tid; e < jc * n2; e += BLOCK_SIZE) {
+            const uint jj = e / n2;
+            const uint b  = e % n2;
+            shr[b * jc + jj] = r2_at((j0 + jj) * n2 + b);
+        }
+        barrier();
+
+        // T[a][jj] = sum_b X[a][b] * R2[j0+jj][b]
+        float t[MAXPER];
+        [[unroll]] for (uint q = 0; q < MAXPER; ++q) {
+            const uint e = tid + q * BLOCK_SIZE;
+            float acc = 0.0;
+            if (e < E) {
+                const uint a  = e / jc;
+                const uint jj = e % jc;
+                for (uint b = 0; b < n2; ++b) {
+                    acc += shx[a * sx + b] * shr[b * jc + jj];
+                }
+            }
+            t[q] = acc;
+        }
+        barrier();
+
+        [[unroll]] for (uint q = 0; q < MAXPER; ++q) {
+            const uint e = tid + q * BLOCK_SIZE;
+            if (e < E) {
+                shx[(e / jc) * st + (e % jc)] = t[q];
+            }
+        }
+        for (uint e = tid; e < n1 * n1; e += BLOCK_SIZE) {
+            shr[(e / n1) * sr1 + (e % n1)] = r1_at(e);
+        }
+        barrier();
+
+        // Y[i][j0+jj] = sum_a R1[i][a] * T[a][jj]
+        [[unroll]] for (uint q = 0; q < MAXPER; ++q) {
+            const uint e = tid + q * BLOCK_SIZE;
+            if (e < E) {
+                const uint i  = e / jc;
+                const uint jj = e % jc;
+                float acc = 0.0;
+                for (uint a = 0; a < n1; ++a) {
+                    acc += shr[i * sr1 + a] * shx[a * st + jj];
+                }
+                data_d[db + i * n2 + j0 + jj] = acc;
+            }
+        }
+    }
+}

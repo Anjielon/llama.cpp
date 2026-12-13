@@ -1,3 +1,5 @@
+#include <set>
+#include <string>
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -34,6 +36,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
+#include "ggml-cuda/tq1r.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -1979,6 +1982,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
 
+    // the TQ1_0R_1024 family has its own rotated int8 mat-vec (tq1r.cu), not the MMVQ templates; with the
+    // ternary mat-vec (tqvec.cu) the TQ1_0 family does not use MMVQ either
+    if (ggml_cuda_tq_is_r1024(src0->type) || (ggml_cuda_tq_planes(src0->type) > 0 && ggml_cuda_tq_vec_enabled())) {
+        return false;
+    }
+
     // fusion is not universally faster on Pascal
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (cc <= GGML_CUDA_CC_PASCAL) {
@@ -2109,10 +2118,107 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, x_up->ne[1], ncols, nchannels, device);
 }
 
+static bool ggml_cuda_verify_exact_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CUDA_VERIFY_EXACT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        return;
+    }
+
+    // ternary types (tq1r.cu): the TQ1_0R_1024 family always takes its own path (rotated activation: int8
+    // mat-vec for ne11 <= 8, fp32-accumulated GEMM otherwise); the TQ1_0 family uses MMVQ for ne11 <= 8 and the
+    // fp32-accumulated plain-decode GEMM for larger batches (one GEMM per plane, every plane exact in fp16).
+    // Batches above the mat-vec range use the int8 MMQ kernels (one tile per plane, rotated activation for the
+    // TQ1_0R_1024 family) unless GGML_CUDA_TQ_MMQ=0, which selects the fp16 decode + per-plane GEMM path.
+    if (ggml_cuda_tq_planes(src0->type) > 0 && ne11 > MMVQ_MAX_BATCH_SIZE &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_cuda_should_use_mmq(src0->type, ggml_cuda_info().devices[ctx.device].cc, ne11, /*n_experts =*/ 0)) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+    if (ggml_cuda_tq_planes(src0->type) > 0 && ggml_cuda_tq_vec_enabled() && ne11 <= TQ1R_MMV_MAX_BATCH &&
+            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && dst->type == GGML_TYPE_F32) {
+        ggml_cuda_mul_mat_tq_vec(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+    if (ggml_cuda_tq_is_r1024(src0->type)) {
+        ggml_cuda_mul_mat_tq1r(ctx, src0, src1, nullptr, dst, /*force_batch =*/ false);
+        return;
+    }
+    if (ggml_cuda_tq_is_tq1_0(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ne11 > MMVQ_MAX_BATCH_SIZE) {
+        ggml_cuda_mul_mat_tq_batch(ctx, src0, src1, dst);
+        return;
+    }
+
+    // Speculative-decoding verification batches (2..8 columns) must give, for every column, exactly what a one-column
+    // decode gives: the kernel choice, block shape and reduction order below all depend on the column count. The
+    // ternary kernels above are column-invariant by construction; for every other weight type run the single-column
+    // path once per column. GGML_CUDA_VERIFY_EXACT=0 restores the batched kernels.
+    if (ne11 >= 2 && ne11 <= 8 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 && ggml_cuda_verify_exact_enabled() &&
+            ggml_cuda_tq_planes(src0->type) == 0) {
+        {
+            // f32/f16/bf16 weights that decode multiplies with the mat-vec kernel: that kernel is column-invariant (its
+            // block size depends on the row length only, every column keeps its own accumulator), so one launch does.
+            const int cc_v        = ggml_cuda_info().devices[ctx.device].cc;
+            const int warp_size_v = ggml_cuda_info().devices[ctx.device].warp_size;
+            const bool bad_pad = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+                && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+            const bool plain = !bad_pad && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+            const bool use_vf = plain && getenv("GGML_CUDA_VERIFY_NO_MMV1") == nullptr &&
+                ggml_cuda_should_use_mmvf(src0->type, cc_v, warp_size_v, src0->ne, src0->nb, 1);
+            // quantized weights that decode multiplies with MMVQ (q8_0 output head, ...): same trick
+            const bool use_vq = plain && getenv("GGML_CUDA_VERIFY_NO_MMVQ1") == nullptr && !use_vf &&
+                !ggml_cuda_should_use_mmvf(src0->type, cc_v, warp_size_v, src0->ne, src0->nb, 1) &&
+                !ggml_cuda_should_use_mmf(src0->type, cc_v, warp_size_v, src0->ne, src0->nb, 1, /*mul_mat_id =*/ false) &&
+                ggml_cuda_should_use_mmvq(src0->type, cc_v, 1);
+            if (use_vf || use_vq) {
+                // The columns become "samples" of the one-column kernel: every one is computed by exactly the code
+                // (ncols_dst == 1) that decode runs, in one launch. (The multi-column instances are NOT bit-equal.)
+                ggml_tensor s1_v = *src1;
+                s1_v.ne[1] = 1;
+                s1_v.ne[3] = ne11;
+                s1_v.nb[3] = nb11;
+                ggml_tensor d_v = *dst;
+                d_v.ne[1] = 1;
+                d_v.ne[3] = ne11;
+                d_v.nb[3] = dst->nb[1];
+                d_v.src[0] = const_cast<ggml_tensor *>(src0);
+                d_v.src[1] = &s1_v;
+                if (use_vf) {
+                    ggml_cuda_mul_mat_vec_f(ctx, src0, &s1_v, nullptr, &d_v);
+                } else {
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, &s1_v, nullptr, &d_v);
+                }
+                return;
+            }
+        }
+        if (getenv("GGML_CUDA_VERIFY_TRACE")) {
+            static std::set<std::string> seen;
+            char b[256];
+            snprintf(b, sizeof b, "%s type=%s ne=[%lld,%lld] ne11=%lld", src0->name, ggml_type_name(src0->type),
+                     (long long) ne00, (long long) ne01, (long long) ne11);
+            if (seen.insert(b).second) { fprintf(stderr, "VERIFY_TRACE per-column mul_mat: %s\n", b); }
+        }
+        for (int64_t j = 0; j < ne11; ++j) {
+            ggml_tensor s1_j = *src1;
+            s1_j.ne[1] = 1;
+            s1_j.data  = (char *) src1->data + j*nb11;
+            ggml_tensor d_j = *dst;
+            d_j.ne[1]  = 1;
+            d_j.data   = (char *) dst->data + j*dst->nb[1];
+            d_j.src[0] = const_cast<ggml_tensor *>(src0);
+            d_j.src[1] = &s1_j;
+            ggml_cuda_mul_mat(ctx, src0, &s1_j, &d_j);
+        }
         return;
     }
 
@@ -2176,6 +2282,14 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    if (ggml_cuda_tq_is_r1024(src0->type) || (ggml_cuda_tq_planes(src0->type) > 0 && ggml_cuda_tq_vec_enabled())) {
+        // int8 mat-vec id up to TQ1R_MMID_MAX_BATCH tokens, then MMQ or sorted path
+        if (dst->ne[2] <= TQ1R_MMID_MAX_BATCH) {
+            return false;
+        }
+        return !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
+    }
+
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -2209,6 +2323,16 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+    // ternary experts, few tokens -> int8 mat-vec per (token, slot)
+    if (ggml_cuda_tq_planes(src0->type) > 0 && ggml_cuda_tq_vec_enabled() && ne2 <= TQ1R_MMID_MAX_BATCH) {
+        ggml_cuda_mul_mat_tq_vec(ctx, src0, src1, ids, dst);
+        return;
+    }
+    if (ggml_cuda_tq_is_r1024(src0->type) && ne2 <= TQ1R_MMID_MAX_BATCH) {
+        ggml_cuda_mul_mat_tq1r(ctx, src0, src1, ids, dst, /*force_batch =*/ false);
+        return;
+    }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -2274,17 +2398,33 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+                assert(expert_to_use < ne02);
                 if (expert_to_use == i02) {
+                    // no break: a token may select the same expert in more than one slot (e.g. sparse
+                    // expert planes, where every expert without a plane maps to the same slot); each
+                    // (token, slot) needs its own sorted row, as on the CPU backend
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
                     tokens_per_expert[i02]++;
-                    break;
                 }
             }
         }
     }
+    // empty slots (id -1, sparse expert planes): one sorted row each after all expert blocks; no expert writes
+    // it, so it stays zero (dst_sorted is cleared below) and the slot contributes nothing, as on the CPU backend
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+            if (expert_to_use < 0) {
+                ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+                ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+            }
+        }
+    }
     GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+    if (ids_to_sorted_host.size() > 0) {
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr, 0, ne2*n_expert_used*ne0*ts_dst_sorted, stream));
+    }
 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
@@ -2343,7 +2483,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
 
-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        if (ggml_cuda_tq_planes(src0->type) > 0) {
+            // ternary types: batched experts take the GEMM path for every expert, also when one expert
+            // receives <= 8 tokens
+            ggml_cuda_mul_mat_tq_batch(ctx, &src0_slice, &src1_slice, &dst_slice);
+        } else {
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         src1_data_cur += src1_slice.nb[2];
@@ -5836,11 +5982,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
+                if (ggml_cuda_tq_planes(a->type) > 0) { // ternary types (MMVQ / tq1r.cu)
+                    return b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && a->ne[0] % ggml_blck_size(a->type) == 0;
+                }
                 switch (a->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_PTQ1_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -5880,6 +6030,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_I32:
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_PTQ1_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -5897,6 +6048,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ3_S:
                     case GGML_TYPE_IQ1_S:
                     case GGML_TYPE_IQ1_M:
+                    case GGML_TYPE_TQ1_0:
+                    case GGML_TYPE_TQ1_0_X2:
+                    case GGML_TYPE_TQ1_0_X3:
+                    case GGML_TYPE_TQ1_0_X4:
+                    case GGML_TYPE_TQ1_0R_1024:
+                    case GGML_TYPE_TQ1_0R_1024_X2:
+                    case GGML_TYPE_TQ1_0R_1024_X3:
+                    case GGML_TYPE_TQ1_0R_1024_X4:
                     case GGML_TYPE_IQ4_XS:
                         return true;
                     case GGML_TYPE_IQ4_NL:

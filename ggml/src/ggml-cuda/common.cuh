@@ -1007,6 +1007,51 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
     static constexpr int bs = sizeof(block_q2_0);
 };
 
+// PTQ1_0 packs trits base-3, five per byte, so element order is not positional. It
+// follows the CPU codec exactly: a 16-byte chunk of qs, then an 8-byte chunk, then qh
+// at four trits per byte. Trits come out by the base-3 remainder recurrence
+// t = (v*3)>>8 with v = (v*3)&0xFF, two integer ops per step and no table.
+static __device__ __forceinline__ int ptq1_0_trit(const block_ptq1_0 * x, const int e) {
+    uint8_t b;
+    int n;
+    if (e < 80) {                       // qs[0..15], chunk of 16
+        b = x->qs[e & 15];              n = e >> 4;
+    } else if (e < 120) {               // qs[16..23], chunk of 8
+        const int t = e - 80;
+        b = x->qs[16 + (t & 7)];        n = t >> 3;
+    } else {                            // qh[0..1], four trits per byte
+        const int t = e - 120;
+        b = x->qh[t & 1];               n = t >> 1;
+    }
+
+    uint32_t v = b;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < n) {
+            v = (v * 3) & 0xFF;
+        }
+    }
+    return (int) ((v * 3) >> 8) - 1;
+}
+
+// Maps four packed trit digits {0,1,2} to signed bytes {-1,0,1}.
+static __device__ __forceinline__ int ptq1_0_trits_to_signed(const uint32_t q) {
+#if defined(GGML_USE_MUSA)
+    // Setting each byte's top bit first keeps the subtraction from borrowing across bytes.
+    return (int) (((q | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+#else
+    return __vsub4(q, 0x01010101);
+#endif // defined(GGML_USE_MUSA)
+}
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
+    static constexpr int qk = QK_PTQ1_0;
+    static constexpr int qr = QR_PTQ1_0;
+    static constexpr int qi = QI_PTQ1_0;
+    static constexpr int bs = sizeof(block_ptq1_0);
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;
@@ -1166,6 +1211,56 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
     static constexpr int qi = QI4_XS;
     static constexpr int bs = sizeof(block_iq4_xs);
 };
+
+// TQ1_0 and its packed multi-plane variants in MMVQ: 8 chunks of 32 elements (one q8_1 block each) per
+// 256-element super-block; the K planes of a packed block are dotted with the same q8_1 blocks.
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_tq1_0);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0_X2> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_tq1_0_x2);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0_X3> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_tq1_0_x3);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0_X4> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_tq1_0_x4);
+};
+
+// TQ1_0R_1024 and its packed variants in MMQ: the 1024-block is handled as four 256-element quarters (one MMQ
+// iteration each); qk and bs describe a quarter, the loader recovers the 1024-block and the quarter from the index.
+#define DECL_TQ1R_TRAITS(T, B)                                \
+template<>                                                    \
+struct ggml_cuda_type_traits<T> {                             \
+    static constexpr int qk = QK_K;                           \
+    static constexpr int qr = 8;                              \
+    static constexpr int qi = 8;                              \
+    static constexpr int bs = sizeof(B)/4;                    \
+};
+DECL_TQ1R_TRAITS(GGML_TYPE_TQ1_0R_1024,    block_tq1_0r_1024)
+DECL_TQ1R_TRAITS(GGML_TYPE_TQ1_0R_1024_X2, block_tq1_0r_1024_x2)
+DECL_TQ1R_TRAITS(GGML_TYPE_TQ1_0R_1024_X3, block_tq1_0r_1024_x3)
+DECL_TQ1R_TRAITS(GGML_TYPE_TQ1_0R_1024_X4, block_tq1_0r_1024_x4)
+#undef DECL_TQ1R_TRAITS
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
@@ -1543,6 +1638,17 @@ struct ggml_backend_cuda_context {
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
+#if defined(GGML_USE_HIP)
+            // rocBLAS may pick split-K kernels that accumulate with atomics: the sum order, hence the result, then
+            // changes from run to run (and with the batch size). Greedy decoding with and without speculation must
+            // match token for token, so forbid atomics unless asked (GGML_HIP_ALLOW_ATOMICS=1).
+            {
+                static const bool allow_atomics = getenv("GGML_HIP_ALLOW_ATOMICS") != nullptr && atoi(getenv("GGML_HIP_ALLOW_ATOMICS")) != 0;
+                if (!allow_atomics) {
+                    CUBLAS_CHECK(hipblasSetAtomicsMode(cublas_handles[device][curr_stream_no], HIPBLAS_ATOMICS_NOT_ALLOWED));
+                }
+            }
+#endif
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
             if (cublas_workspace_sizes[device] == 0) {
                 const int cc = ggml_cuda_info().devices[device].cc;

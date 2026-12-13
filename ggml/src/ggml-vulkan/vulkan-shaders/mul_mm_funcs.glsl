@@ -1,3 +1,7 @@
+#if defined(DATA_A_TQ1_0R_1024)
+#include "tq1_0r_1024_common.glsl"
+#endif
+
 // k_pair is the K coordinate measured in FLOAT_TYPEV2 elements.
 uint a_shmem_index(uint m, uint k_pair) {
     if (APPLY_SLM_A_RESHAPE) {
@@ -15,6 +19,16 @@ uint a_shmem_stride() {
 
 void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
+}
+
+// base-3 digit (0..2) of each of the four bytes of w at multiplier m = 3^t, as the reference ((b * m) & 255) * 3 >> 8:
+// bytes 0,2 and 1,3 are processed as two 16-bit fields (255 * 81 < 65536, so no carry crosses a field)
+uint ptq1_0_digits4(const uint w, const uint m) {
+    uint lo = ((w & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    uint hi = (((w >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    lo = ((lo * 3u) >> 8) & 0x00030003u;
+    hi = ((hi * 3u) >> 8) & 0x00030003u;
+    return lo | (hi << 8);
 }
 
 void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
@@ -88,6 +102,60 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         store_a(col, k_pair + k, FLOAT_TYPEV2(dl * (bitfieldExtract(grid, 4 * k    , 2) + delta),
                                             dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
 
+    }
+#elif defined(DATA_A_TQ1_0R_1024)
+    // TQ1_0R_1024 and its packed planes, decoded in the rotated domain: B must be rotated by
+    // rot_y_tq1_0r_1024.comp first. w = sum over planes of d[e / 128] * trit, no inverse transform.
+    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+    const uint k_pair = row * LOAD_VEC_A / 2;
+
+    const uint blk = idx / (1024u / LOAD_VEC_A);
+    const uint e0  = (idx % (1024u / LOAD_VEC_A)) * LOAD_VEC_A;
+
+    // 8 consecutive weights share one region of the 256-weight group: digit t and consecutive bytes, so the
+    // position is computed once (qs: t = e / 32 or (e - 160) / 16; qh: four bytes, digits t0 and t0 + 1)
+    const uint q  = e0 >> 8;
+    const uint e  = e0 & 255u;
+    const bool hq = e >= 240u;
+    const uint t0 = e < 160u ? (e >> 5) : (hq ? ((e - 240u) >> 2) : ((e - 160u) >> 4));
+    const uint b0 = e < 160u ? (e & 31u) : (32u + ((e - 160u) & 15u));   // byte in the quarter's qs
+    const uint m0 = t0 == 0u ? 1u : (t0 == 1u ? 3u : (t0 == 2u ? 9u : (t0 == 3u ? 27u : 81u)));
+    const uint m1 = hq ? m0 * 3u : m0;
+
+    // one 32-bit load per 4 weights and plane; the base-3 digits of the 4 bytes come from a SWAR
+    // multiply-shift (bytes 0,2 and 1,3 as two 16-bit fields), w = sum_p d_p * digit - sum_p d_p
+    float v[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        v[j] = 0.0;
+    }
+    float dsum = 0.0;
+    [[unroll]] for (uint pk = 0u; pk < PACKED_K; ++pk) {
+        const uint ib = blk * PACKED_K + pk;
+        const float d = unpackHalf2x16(data_a_tq32[ib].d[e0 >> 8])[(e0 >> 7) & 1u];
+        dsum += d;
+        uint w[2];
+        if (hq) {
+            w[0] = data_a_tq32[ib].qh[q];
+            w[1] = w[0];
+        } else {
+            w[0] = data_a_tq32[ib].qs[q * 12u + (b0 >> 2)];
+            w[1] = data_a_tq32[ib].qs[q * 12u + (b0 >> 2) + 1u];
+        }
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            const uint m = h == 0u ? m0 : m1;
+            uint lo = ((w[h] & 0x00FF00FFu) * m) & 0x00FF00FFu;
+            uint hi = (((w[h] >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
+            lo = ((lo * 3u) >> 8) & 0x00030003u;
+            hi = ((hi * 3u) >> 8) & 0x00030003u;
+            const uint dg = lo | (hi << 8);
+            v[4u * h     ] = fma(d, float( dg        & 255u), v[4u * h     ]);
+            v[4u * h + 1u] = fma(d, float((dg >>  8) & 255u), v[4u * h + 1u]);
+            v[4u * h + 2u] = fma(d, float((dg >> 16) & 255u), v[4u * h + 2u]);
+            v[4u * h + 3u] = fma(d, float( dg >> 24        ), v[4u * h + 3u]);
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        store_a(col, k_pair + j, FLOAT_TYPEV2(v[2u * j] - dsum, v[2u * j + 1u] - dsum));
     }
 #elif defined(DATA_A_IQ1_M)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
@@ -616,6 +684,53 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+    } else if (MmTypeA == GGML_TYPE_PTQ1_0) {
+        // 8 consecutive weights per thread. They share one packed region and one base-3 digit, so the whole group
+        // is two 32-bit loads and a SWAR multiply-shift over four bytes at a time (bytes 0,2 and 1,3 as two 16-bit
+        // fields, 255 * 81 < 65536): weights 0..79 are digit e / 16 of qs[0..15], 80..119 digit (e - 80) / 8 of
+        // qs[16..23], 120..127 digit (e - 120) / 2 of qh[0..1] (bytes qh0, qh1 alternate, two digits per word).
+        // Same values as the per-weight decode: d * (digit - 1) in float, then the conversion to FLOAT_TYPE.
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+
+        const uint ib = idx / 16u;
+        const uint e0 = (idx % 16u) * 8u;
+
+        const uint qh_d = a_ptq1_0_p32.data[ib].qh_d;
+        const float d = unpackHalf2x16(qh_d).y;
+
+        uint w[2];
+        uint m[2];
+        if (e0 < 80u) {
+            const uint wi = (e0 & 15u) >> 2;
+            w[0] = a_ptq1_0_p32.data[ib].qs[wi];
+            w[1] = a_ptq1_0_p32.data[ib].qs[wi + 1u];
+            const uint t = e0 >> 4;
+            m[0] = t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
+            m[1] = m[0];
+        } else if (e0 < 120u) {
+            w[0] = a_ptq1_0_p32.data[ib].qs[4];
+            w[1] = a_ptq1_0_p32.data[ib].qs[5];
+            const uint t = (e0 - 80u) >> 3;
+            m[0] = t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
+            m[1] = m[0];
+        } else {
+            // weights 120..123: qh0 qh1 qh0 qh1 at digits 0 0 1 1; 124..127 at digits 2 2 3 3
+            const uint qh = qh_d & 0xFFFFu;
+            w[0] = qh | (qh << 16);
+            w[1] = w[0];
+            m[0] = 1u;
+            m[1] = 9u;
+        }
+
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            // qh: bytes 0,1 at multiplier m, bytes 2,3 at 3 m (w[h] repeats qh in both halves)
+            const uint dg = e0 < 120u ? ptq1_0_digits4(w[h], m[h])
+                                      : (ptq1_0_digits4(w[h], m[h]) & 0x0000FFFFu) | (ptq1_0_digits4(w[h], 3u * m[h]) & 0xFFFF0000u);
+            const vec4 v = d * (vec4(float(dg & 255u), float((dg >> 8) & 255u), float((dg >> 16) & 255u), float(dg >> 24)) - 1.0);
+            const uint k_pair = row * mm_load_vec_a() / 2u + 2u * h;
+            store_a(col, k_pair,      FLOAT_TYPEV2(v.xy));
+            store_a(col, k_pair + 1u, FLOAT_TYPEV2(v.zw));
+        }
     } else if (MmTypeA == GGML_TYPE_TQ2_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 

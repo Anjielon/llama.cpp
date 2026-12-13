@@ -12,6 +12,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <array>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -788,6 +789,21 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// optional recovery-expert block of a MoE layer: an additive block with its OWN
+// router on the MoE input, y = MoE(x) + sum_{e in topk(R x)} w_e D_e(silu(G_e x) * U_e x) [+ D_s(silu(G_s x) * U_s x)],
+// w = renormalised softmax over the selected recovery experts; every weight a sum of 1-3 planes (absent planes nullptr)
+struct llm_rexp_layer {
+    ggml_tensor * gate_inp[3] = { nullptr, nullptr, nullptr }; // [n_embd, n_rexp]
+    ggml_tensor * gate[2]     = { nullptr, nullptr };           // [n_embd, n_ff_rexp, n_rexp]
+    ggml_tensor * up[2]       = { nullptr, nullptr };
+    ggml_tensor * down[2]     = { nullptr, nullptr };           // [n_ff_rexp, n_embd, n_rexp]
+    ggml_tensor * sh_gate[2]  = { nullptr, nullptr };           // [n_embd, n_ff_rexp] shared recovery expert (optional)
+    ggml_tensor * sh_up[2]    = { nullptr, nullptr };
+    ggml_tensor * sh_down[2]  = { nullptr, nullptr };
+
+    bool present() const { return gate_inp[0] && gate[0] && up[0] && down[0]; }
+};
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -810,6 +826,8 @@ struct llm_graph_params {
     const llama_prec_policy * prec_policy = nullptr;
 
     const llama_hadamard * hdmd = nullptr;
+
+    const std::vector<llm_rexp_layer> * rexp = nullptr; // per layer, nullptr = no recovery experts in the model
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1018,6 +1036,34 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// optional residual plane of the routed experts, on a subset of the experts:
+// W_e += W2[map[e]] for every expert e with map[e] >= 0; a null map means that W2 covers all the experts
+struct llm_moe_exps2 {
+    ggml_tensor * up       = nullptr; // [n_embd, n_ff,   n_slots]
+    ggml_tensor * gate     = nullptr; // [n_embd, n_ff,   n_slots]
+    ggml_tensor * down     = nullptr; // [n_ff,   n_embd, n_slots]
+    ggml_tensor * up_map   = nullptr; // F32 [1, n_expert]: slot of each expert, -1 = none
+    ggml_tensor * gate_map = nullptr;
+    ggml_tensor * down_map = nullptr;
+    // optional: third plane, same semantics (map: expert -> slot, -1 = none; no map: prefix of ne[2] experts)
+    ggml_tensor * up3       = nullptr;
+    ggml_tensor * gate3     = nullptr;
+    ggml_tensor * down3     = nullptr;
+    ggml_tensor * up3_map   = nullptr;
+    ggml_tensor * gate3_map = nullptr;
+    ggml_tensor * down3_map = nullptr;
+    // shared-basis low-rank branches of gate/up (either an own basis each, or one basis for both):
+    //   y += C[e] (D^T x),  D [n_embd, r] per layer,  C [r, n_ff, n_expert];  up to two branches each
+    ggml_tensor * up_lr_d[2]   = { nullptr, nullptr };
+    ggml_tensor * up_lr_c[2]   = { nullptr, nullptr };
+    ggml_tensor * gate_lr_d[2] = { nullptr, nullptr };
+    ggml_tensor * gate_lr_c[2] = { nullptr, nullptr };
+
+    bool any() const {
+        return up || gate || down || up3 || gate3 || down3 || up_lr_c[0] || up_lr_c[1] || gate_lr_c[0] || gate_lr_c[1];
+    }
+};
+
 struct llm_graph_context {
     const llm_arch arch;
 
@@ -1068,6 +1114,7 @@ struct llm_graph_context {
     const llama_prec_policy * prec_policy;
 
     const llama_hadamard * hdmd;
+    const std::vector<llm_rexp_layer> * rexp;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1111,6 +1158,12 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur,
               ggml_tensor * w_s = nullptr) const;
+
+    // rotated activation x' = (R1 kron R2) x, built once per (x, r1, r2) in the graph
+    ggml_tensor * build_kron_rot(ggml_tensor * cur, ggml_tensor * r1, ggml_tensor * r2) const;
+    // y + mu * sum(x') (mu already shaped like y in dimensions 1..3, or broadcastable)
+    ggml_tensor * build_kron_rot_shift(ggml_tensor * y, ggml_tensor * mu, ggml_tensor * xr) const;
+    mutable std::map<std::array<const ggml_tensor *, 3>, ggml_tensor *> kron_rot_cache;
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
     // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
@@ -1195,7 +1248,8 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+     const llm_moe_exps2 * exps2 = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1223,7 +1277,11 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+     const llm_moe_exps2 * exps2 = nullptr) const;
+
+    // recovery-expert block of layer il on the MoE input (nullptr when the layer has none)
+    ggml_tensor * build_rexp(ggml_tensor * cur, int il) const;
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     ggml_tensor * build_moe_cache_slots(
@@ -1239,7 +1297,9 @@ struct llm_graph_context {
     //
 
     // tok_scale: applied to token rows only
-    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+    // tok_embd_planes: optional extra planes of the table, rows summed in fp32 on the token paths
+    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f,
+                                 ggml_tensor * tok_embd_plane2 = nullptr, ggml_tensor * tok_embd_plane3 = nullptr) const;
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;

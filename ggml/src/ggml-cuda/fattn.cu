@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include <cstdlib>
 
 #if !defined(GGML_USE_MUSA)
 
@@ -778,8 +779,69 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// Speculative-decoding verification must reproduce plain decoding bit for bit. The kernel (and its KV split) the
+// heuristics pick for 2..FATTN_EXACT_MAX_COLS query columns is not the one picked for a single column, so the result
+// of a column depends on how many other columns share the launch. For these small batches run the very same
+// single-column launch decoding does, once per column. GGML_CUDA_VERIFY_EXACT=0 restores the batched launch.
+#define FATTN_EXACT_MAX_COLS 8
+
+static bool ggml_cuda_fattn_verify_exact() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CUDA_VERIFY_EXACT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    {
+        const ggml_tensor * Q    = dst->src[0];
+        const ggml_tensor * mask = dst->src[3];
+        if (Q->ne[1] >= 2 && Q->ne[1] <= FATTN_EXACT_MAX_COLS && Q->ne[3] == 1 && dst->ne[3] == 1 && dst->ne[2] == Q->ne[1] &&
+                ggml_cuda_fattn_verify_exact()) {
+            // Preferred: ONE launch with the single-column tile configuration and KV split (one tile per column), which
+            // reproduces the single-column decode bit for bit. Only when decode itself uses the tile kernel.
+            {
+                ggml_tensor q_1 = *Q;
+                q_1.ne[1] = 1;
+                ggml_tensor d_1 = *dst;
+                d_1.src[0] = &q_1;
+                const int dev = ggml_cuda_get_device();
+                if (getenv("GGML_CUDA_VERIFY_NO_FA1") == nullptr && ggml_cuda_get_best_fattn_kernel(dev, dst) == BEST_FATTN_KERNEL_TILE &&
+                        ggml_cuda_get_best_fattn_kernel(dev, &d_1) == BEST_FATTN_KERNEL_TILE) {
+                    ggml_cuda_fattn_colinv = true;
+                    ggml_cuda_flash_attn_ext_tile(ctx, dst);
+                    ggml_cuda_fattn_colinv = false;
+                    return;
+                }
+            }
+            if (getenv("GGML_CUDA_VERIFY_TRACE")) {
+                fprintf(stderr, "VERIFY_TRACE per-column flash_attn: D=%lld ne1=%lld nkv=%lld kernel=%d\n", (long long) Q->ne[0], (long long) Q->ne[1], (long long) dst->src[1]->ne[1], (int) ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst));
+            }
+            // Ascending order: the launch of column j puts its scratch memory right after its own output slice, which
+            // only holds columns that are still to be computed.
+            for (int64_t j = 0; j < Q->ne[1]; ++j) {
+                ggml_tensor q_j = *Q;
+                q_j.ne[1] = 1;
+                q_j.data  = (char *) Q->data + j*Q->nb[1];
+                ggml_tensor m_j;
+                if (mask) {
+                    m_j      = *mask;
+                    m_j.data = (char *) mask->data + j*mask->nb[1];
+                }
+                ggml_tensor d_j = *dst;
+                d_j.ne[2] = 1;
+                d_j.data  = (char *) dst->data + j*dst->nb[2];
+                d_j.src[0] = &q_j;
+                if (mask) {
+                    d_j.src[3] = &m_j;
+                }
+                ggml_cuda_flash_attn_ext(ctx, &d_j);
+            }
+            return;
+        }
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
