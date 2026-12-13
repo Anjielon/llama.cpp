@@ -60,6 +60,7 @@ uint mm_load_vec_a() {
     case GGML_TYPE_Q4_0:
     case GGML_TYPE_Q4_1:
     case GGML_TYPE_Q5_1:
+    case GGML_TYPE_PTQ1_0:
         return 8u;
     case GGML_TYPE_Q2_0:
     case GGML_TYPE_Q5_0:
@@ -121,6 +122,7 @@ layout (binding = 0) readonly buffer BUF_Q5_1_P32   { block_q5_1_packed32 data[]
 layout (binding = 0) readonly buffer BUF_Q2_K_P32   { block_q2_K_packed32 data[];   } a_q2_k_p32;
 layout (binding = 0) readonly buffer BUF_Q4_K_P32   { block_q4_K_packed32 data[];   } a_q4_k_p32;
 layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[];   } a_q5_k_p32;
+layout (binding = 0) readonly buffer BUF_PTQ1_0_P32 { block_ptq1_0_packed32 data[]; } a_ptq1_0_p32;
 #endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
