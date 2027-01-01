@@ -444,7 +444,8 @@ function(hf_download version out_var out_resolved)
     if(NOT "${version}" STREQUAL "")
         list(APPEND candidates "${version}")
     endif()
-    list(APPEND candidates "latest")
+    # No fallback to "latest": its layout follows upstream master and may not
+    # match this tree. Without assets the server is built without the web UI.
 
     foreach(resolved ${candidates})
         set(base "https://huggingface.co/buckets/${HF_BUCKET}/resolve/${resolved}")
